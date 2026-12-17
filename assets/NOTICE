@@ -1,0 +1,28 @@
+brand-marks.ttf comes from these sources:
+
+- Claude, Codex, Antigravity, OpenCode, Cursor, Grok, GitHub Copilot and Amp marks (glyphs
+  U+F001 to U+F006, U+F008 and U+F009): path data from Lobe Icons, Copyright (c) 2023 LobeHub,
+  under the MIT License.
+- GitHub mark (glyph U+F000): path data from Simple Icons, CC0 1.0.
+- Warp mark (glyph U+F00A): path data from Simple Icons, CC0 1.0.
+- Factory Droid mark (glyph U+F007): path data from Factory-AI/factory-zed-extension, Apache
+  License 2.0.
+
+The logos remain the trademarks of their owners; they only name the service a reading comes from.
+
+MIT License (Lobe Icons)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

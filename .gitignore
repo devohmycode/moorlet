@@ -1,0 +1,11 @@
+/target
+
+# Icon renders, previews and the cutter's Python packages: rebuilt from Icons/_source
+/Icons/_source/blender/
+/Icons/_source/prototypes/
+# This PC's theme and wallpapers, and the build cache: measured again on each machine
+/Icons/_source/environment.json
+/Icons/_source/.build-cache.json
+
+# Planning documents stay local
+/docs/plans/

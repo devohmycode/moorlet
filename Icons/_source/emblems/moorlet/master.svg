@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8">
+  <!-- Moorlet: the M of the application logo, on a grid of cells -->
+  <g id="shape">
+    <path d="M0 8 V0 H2 L4 3 L6 0 H8 V8 H6 V3.6 L4 6.6 L2 3.6 V8 Z"/>
+  </g>
+  <g id="details"/>
+</svg>

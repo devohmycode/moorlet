@@ -1,0 +1,35 @@
+{
+  "style": "vitrail3d",
+  "sizes": [
+    16,
+    20,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    256
+  ],
+  "icons": {
+    "Moorlet": {
+      "emblem": "moorlet",
+      "color": "#4F8A3A",
+      "shape": "tile",
+      "notch": [
+        {
+          "edge": "top",
+          "width": 0.54,
+          "depth": 0.08,
+          "color": "#071933"
+        },
+        {
+          "edge": "bottom",
+          "width": 0.34,
+          "depth": 0.11,
+          "color": "#071933"
+        }
+      ]
+    }
+  }
+}
