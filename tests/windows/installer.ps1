@@ -22,6 +22,7 @@ $uninstall = Join-Path $folder 'uninstall.exe'
 $registered = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Moorlet'
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Moorlet.lnk'
+$desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Moorlet.lnk'
 
 Add-Type -Namespace Moorlet -Name Win -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -33,15 +34,22 @@ function Confirm-Result($value, [string]$message) {
     "PASS $message"
 }
 function Get-Startup { (Get-ItemProperty -LiteralPath $run -Name 'Moorlet' -ErrorAction SilentlyContinue).Moorlet }
-function Invoke-Package([string]$path) {
-    $job = Start-Process -WindowStyle Hidden -FilePath $path -ArgumentList '/S' -PassThru
-    if (!$job.WaitForExit(60000)) { throw "Timeout $path" }
-    Confirm-Result ($job.ExitCode -eq 0) "Exit code 0 for $(Split-Path $path -Leaf)"
+function Invoke-Package([string]$path, [string]$options = '/S') {
+    $job = Start-Process -WindowStyle Hidden -FilePath $path -ArgumentList $options -PassThru
+    if (!$job.WaitForExit(90000)) { throw "Timeout $path" }
+    Confirm-Result ($job.ExitCode -eq 0) "Exit code 0 for $(Split-Path $path -Leaf) $options"
+}
+function Start-Moorlet {
+    $process = Start-Process -FilePath $exe -PassThru
+    Start-Sleep -Seconds 3
+    if ($process.HasExited) { throw 'FAIL Moorlet is running' }
+    $process
 }
 
-# Installation.
+# Installation, with the desktop shortcut.
 Confirm-Result ((Get-Item $setup).VersionInfo.ProductVersion -eq $manifest.Version) "Installer version $($manifest.Version)"
-Invoke-Package $setup
+Invoke-Package $setup '/S /DESKTOPSHORTCUT'
+Confirm-Result (Test-Path -LiteralPath $desktopShortcut) 'Desktop shortcut'
 Confirm-Result (Test-Path -LiteralPath $exe) 'Installed moorlet.exe'
 Confirm-Result ((Get-FileHash -LiteralPath $exe).Hash -eq $manifest.ExecutableSha256) 'Installed executable matches the build'
 Confirm-Result (Test-Path -LiteralPath (Join-Path $folder 'THIRD-PARTY-NOTICES.txt')) 'Installed third-party notices'
@@ -65,10 +73,26 @@ if (!$started) {
 }
 if ($Desktop) { Confirm-Result $started 'Moorlet started and opened its windows on the desktop' }
 if ($started) { 'PASS Moorlet started and opened its windows' } else { "NOTE Moorlet did not open its windows in this session (exited: $($app.HasExited))" }
-"NOTE running before uninstall: $((Get-Process moorlet -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }) -join ', ')"
 New-ItemProperty -LiteralPath $run -Name 'Moorlet' -Value "`"$exe`"" -PropertyType String -Force | Out-Null
 
-# Uninstallation: Moorlet closes, its files, shortcut, entries and sign-in value go.
+# Reinstallation, uninstalling first: Moorlet closes, the sign-in value and desktop shortcut stay.
+Invoke-Package $setup '/S /UNINSTALLFIRST'
+Confirm-Result ($app.WaitForExit(5000)) 'Reinstallation closed Moorlet'
+Confirm-Result ((Get-FileHash -LiteralPath $exe).Hash -eq $manifest.ExecutableSha256) 'Reinstalled executable matches the build'
+Confirm-Result (Test-Path -LiteralPath $uninstall) 'Reinstalled uninstaller'
+Confirm-Result ((Get-ItemProperty -LiteralPath $registered).DisplayVersion -eq $manifest.Version) 'Uninstall entry after reinstallation'
+Confirm-Result ((Get-Startup) -eq "`"$exe`"") 'Sign-in value kept by the reinstallation'
+Confirm-Result (Test-Path -LiteralPath $desktopShortcut) 'Desktop shortcut kept by the reinstallation'
+
+# Installation over the current one.
+$app = Start-Moorlet
+Invoke-Package $setup '/S'
+Confirm-Result ($app.WaitForExit(5000)) 'Installation over closed Moorlet'
+Confirm-Result ((Get-FileHash -LiteralPath $exe).Hash -eq $manifest.ExecutableSha256) 'Executable after installation over'
+Confirm-Result ((Get-Startup) -eq "`"$exe`"") 'Sign-in value kept by the installation over'
+
+# Uninstallation: Moorlet closes, its files, shortcuts, entries and sign-in value go.
+$app = Start-Moorlet
 Invoke-Package $uninstall
 for ($i = 0; $i -lt 80 -and ((Test-Path -LiteralPath $folder) -or (Test-Path -LiteralPath $registered)); $i++) { Start-Sleep -Milliseconds 150 }
 if ($started) {
@@ -77,6 +101,7 @@ if ($started) {
 Confirm-Result ($app.WaitForExit(5000)) 'Moorlet process ended'
 Confirm-Result (!(Test-Path -LiteralPath $folder)) 'Removed the installation folder'
 Confirm-Result (!(Test-Path -LiteralPath $shortcut)) 'Removed the Start menu shortcut'
+Confirm-Result (!(Test-Path -LiteralPath $desktopShortcut)) 'Removed the desktop shortcut'
 Confirm-Result (!(Test-Path -LiteralPath $registered)) 'Removed the uninstall entry'
 Confirm-Result (!(Get-Startup)) 'Removed the sign-in value of this copy'
 'PASS Moorlet installer'

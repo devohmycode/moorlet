@@ -14,6 +14,7 @@ ManifestDPIAware true
 !include LogicLib.nsh
 !include FileFunc.nsh
 !include WinMessages.nsh
+!include nsDialogs.nsh
 
 !ifndef VERSION
   !error "VERSION is missing: makensis /DVERSION=x.y.z"
@@ -54,8 +55,20 @@ BrandingText "${PRODUCT} ${VERSION}"
 !define MUI_LANGDLL_REGISTRY_VALUENAME "Language"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "$(RunMoorlet)"
+; The finish page's second box makes the desktop shortcut (MUI's "show readme" box, renamed).
+!define MUI_FINISHPAGE_SHOWREADME ""
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(DesktopShortcut)"
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
+
+; The previous installation, when there is one: its folder and version.
+Var Existing
+Var ExistingVersion
+; 1: uninstall the previous installation first; 0: install over it.
+Var UninstallFirst
+Var RadioUninstall
 
 !insertmacro MUI_PAGE_WELCOME
+Page custom ExistingPage ExistingLeave
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -71,6 +84,20 @@ LangString RunMoorlet ${LANG_FRENCH} "Lancer Moorlet"
 LangString RunMoorlet ${LANG_ENGLISH} "Run Moorlet"
 LangString StillRunning ${LANG_FRENCH} "Moorlet est encore ouvert et ne se ferme pas. Quittez-le depuis son menu, puis relancez ce programme."
 LangString StillRunning ${LANG_ENGLISH} "Moorlet is still open and does not close. Quit it from its menu, then run this program again."
+LangString DesktopShortcut ${LANG_FRENCH} "Créer un raccourci sur le Bureau"
+LangString DesktopShortcut ${LANG_ENGLISH} "Create a desktop shortcut"
+LangString ExistingTitle ${LANG_FRENCH} "Moorlet est déjà installé"
+LangString ExistingTitle ${LANG_ENGLISH} "Moorlet is already installed"
+LangString ExistingSubtitle ${LANG_FRENCH} "Choisissez comment installer la version ${VERSION}."
+LangString ExistingSubtitle ${LANG_ENGLISH} "Choose how to install version ${VERSION}."
+LangString ExistingText ${LANG_FRENCH} "La version $ExistingVersion est installée dans $Existing. Vos réglages et le lancement à l'ouverture de session sont conservés dans les deux cas."
+LangString ExistingText ${LANG_ENGLISH} "Version $ExistingVersion is installed in $Existing. Your settings and the start at sign-in are kept either way."
+LangString ExistingUninstall ${LANG_FRENCH} "Désinstaller puis réinstaller (recommandé)"
+LangString ExistingUninstall ${LANG_ENGLISH} "Uninstall, then install again (recommended)"
+LangString ExistingKeep ${LANG_FRENCH} "Installer par-dessus la version actuelle"
+LangString ExistingKeep ${LANG_ENGLISH} "Install over the current version"
+LangString UninstallFailed ${LANG_FRENCH} "La désinstallation de la version précédente a échoué (code $0)."
+LangString UninstallFailed ${LANG_ENGLISH} "Uninstalling the previous version failed (code $0)."
 
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${PRODUCT}"
@@ -112,15 +139,91 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "${PUBLISHER}"
 
 Function .onInit
   !insertmacro MUI_LANGDLL_DISPLAY
+  ReadRegStr $Existing HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  ReadRegStr $ExistingVersion HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+  ${IfNot} ${FileExists} "$Existing\uninstall.exe"
+    StrCpy $Existing ""
+  ${EndIf}
+  ; Uninstalling first is the recommended choice on the page; a silent installation installs over
+  ; the previous one unless /UNINSTALLFIRST is given.
+  StrCpy $UninstallFirst 1
+  ${If} ${Silent}
+    StrCpy $UninstallFirst 0
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/UNINSTALLFIRST" $1
+    ${IfNot} ${Errors}
+      StrCpy $UninstallFirst 1
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit
   !insertmacro MUI_UNGETLANGUAGE
 FunctionEnd
 
+; Shown only when Moorlet is already installed: uninstall it first, or install over it.
+Function ExistingPage
+  ${If} $Existing == ""
+    Abort
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "$(ExistingTitle)" "$(ExistingSubtitle)"
+  nsDialogs::Create 1018
+  Pop $0
+  ${NSD_CreateLabel} 0 0 100% 36u "$(ExistingText)"
+  Pop $0
+  ${NSD_CreateRadioButton} 10u 44u -10u 12u "$(ExistingUninstall)"
+  Pop $RadioUninstall
+  ${NSD_CreateRadioButton} 10u 60u -10u 12u "$(ExistingKeep)"
+  Pop $0
+  ${If} $UninstallFirst = 1
+    ${NSD_Check} $RadioUninstall
+  ${Else}
+    ${NSD_Check} $0
+  ${EndIf}
+  nsDialogs::Show
+FunctionEnd
+
+Function ExistingLeave
+  ${NSD_GetState} $RadioUninstall $0
+  ${If} $0 = ${BST_CHECKED}
+    StrCpy $UninstallFirst 1
+  ${Else}
+    StrCpy $UninstallFirst 0
+  ${EndIf}
+FunctionEnd
+
+Function CreateDesktopShortcut
+  CreateShortcut "$DESKTOP\${PRODUCT}.lnk" "$INSTDIR\${EXE}"
+FunctionEnd
+
 Section "Moorlet" SecMain
   SectionIn RO
   !insertmacro CloseMoorlet
+
+  ; The previous installation's own uninstaller, run from a copy so that it can remove its folder,
+  ; with /REINSTALL so that it keeps the start at sign-in and the desktop shortcut.
+  ${If} $Existing != ""
+  ${AndIf} $UninstallFirst = 1
+    InitPluginsDir
+    CopyFiles /SILENT "$Existing\uninstall.exe" "$PLUGINSDIR\previous-uninstall.exe"
+    ExecWait '"$PLUGINSDIR\previous-uninstall.exe" /S /REINSTALL _?=$Existing' $0
+    ${If} $0 <> 0
+      MessageBox MB_OK|MB_ICONSTOP "$(UninstallFailed)" /SD IDOK
+      SetErrorLevel 3
+      Quit
+    ${EndIf}
+  ${EndIf}
+
+  ; A silent installation makes the desktop shortcut only when asked (/DESKTOPSHORTCUT).
+  ${If} ${Silent}
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/DESKTOPSHORTCUT" $1
+    ${IfNot} ${Errors}
+      Call CreateDesktopShortcut
+    ${EndIf}
+  ${EndIf}
 
   SetOutPath "$INSTDIR"
   File "${SOURCE}\${EXE}"
@@ -146,11 +249,19 @@ SectionEnd
 Section "Uninstall"
   !insertmacro CloseMoorlet
 
-  ; Moorlet's own "start at sign-in" entry, only when it points at this copy: a copy elsewhere
-  ; keeps its own.
-  ReadRegStr $0 HKCU "${RUN_KEY}" "${PRODUCT}"
-  ${If} $0 == '"$INSTDIR\${EXE}"'
-    DeleteRegValue HKCU "${RUN_KEY}" "${PRODUCT}"
+  ; /REINSTALL: the installer of a new version runs this first, then installs again; the start at
+  ; sign-in and the desktop shortcut stay for it.
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/REINSTALL" $1
+  ${If} ${Errors}
+    ; Moorlet's own "start at sign-in" entry, only when it points at this copy: a copy elsewhere
+    ; keeps its own.
+    ReadRegStr $0 HKCU "${RUN_KEY}" "${PRODUCT}"
+    ${If} $0 == '"$INSTDIR\${EXE}"'
+      DeleteRegValue HKCU "${RUN_KEY}" "${PRODUCT}"
+    ${EndIf}
+    Delete "$DESKTOP\${PRODUCT}.lnk"
   ${EndIf}
 
   Delete "$SMPROGRAMS\${PRODUCT}.lnk"
