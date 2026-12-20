@@ -110,19 +110,45 @@ fn file_description(path: &str) -> Option<String> {
         }
         let pair = value as *const u16;
         let (lang, codepage) = (*pair, *pair.add(1));
-        let key = HSTRING::from(format!("\\StringFileInfo\\{lang:04x}{codepage:04x}\\FileDescription"));
-        if !VerQueryValueW(block.as_ptr() as *const _, &key, &mut value, &mut len).as_bool() || len == 0 {
-            return None;
-        }
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(value as *const u16, len as usize));
-        let text = text.trim_end_matches('\0').trim();
-        (!text.is_empty()).then(|| text.to_string())
+        let field = |name: &str| -> Option<String> {
+            let key = HSTRING::from(format!("\\StringFileInfo\\{lang:04x}{codepage:04x}\\{name}"));
+            let mut value = std::ptr::null_mut();
+            let mut len = 0u32;
+            if !VerQueryValueW(block.as_ptr() as *const _, &key, &mut value, &mut len).as_bool() || len == 0 {
+                return None;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(value as *const u16, len as usize));
+            let text = text.trim_end_matches('\0').trim();
+            (!text.is_empty()).then(|| text.to_string())
+        };
+        pick_name(field("FileDescription"), field("ProductName"))
+    }
+}
+
+/// An executable's name from its description, or from its product's name when the description
+/// only names the runtime it is built on (GitHub Desktop says « Electron »).
+fn pick_name(description: Option<String>, product: Option<String>) -> Option<String> {
+    const RUNTIMES: [&str; 6] = ["electron", "chromium", "node.js", "cefsharp", "java(tm) platform se binary", "tauri app"];
+    match description {
+        Some(d) if !RUNTIMES.contains(&d.to_lowercase().as_str()) => Some(d),
+        d => product.filter(|p| !RUNTIMES.contains(&p.to_lowercase().as_str())).or(d),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_an_electron_application_by_its_product() {
+        let s = |t: &str| Some(t.to_string());
+        assert_eq!(pick_name(s("Electron"), s("GitHub Desktop")), s("GitHub Desktop"));
+        assert_eq!(pick_name(s("Visual Studio Code"), s("Visual Studio Code")), s("Visual Studio Code"));
+        assert_eq!(pick_name(None, s("Discord")), s("Discord"));
+        // Both generic: the description is all there is.
+        assert_eq!(pick_name(s("Electron"), s("Electron")), s("Electron"));
+        assert_eq!(pick_name(None, None), None);
+    }
 
     #[test]
     fn an_old_dock_file_reads_as_is() {

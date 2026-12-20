@@ -26,6 +26,7 @@ mod hw;
 mod icons;
 mod dock_icons;
 mod vistalet;
+mod winkey;
 mod vistalet_window;
 mod running;
 mod settings;
@@ -634,6 +635,7 @@ fn main() -> Result<()> {
     });
     autostart::refresh();
     register_shortcuts();
+    watch_win_key();
     refresh_bar(true);
     // The clock and the status icons are read again every second; the bar redraws when they change.
     unsafe {
@@ -2942,11 +2944,18 @@ const LOGO_DOCK_MAGNIFY: usize = 144;
 const LOGO_THEMES: usize = 146;
 /// The Appearance page: the glass level and the blur of the bar and of the dock, and the tint.
 const PAGE_LOOK: usize = 16;
+/// The options' pages by theme: the bar, the dock, Windows, the weather.
+const PAGE_OPT_BAR: usize = 17;
+const PAGE_OPT_DOCK: usize = 18;
+const PAGE_OPT_WINDOWS: usize = 19;
+const PAGE_OPT_WEATHER: usize = 15;
 const LOOK_BAR_GLASS: usize = 700;
 const LOOK_BAR_BLUR: usize = 701;
 const LOOK_DOCK_GLASS: usize = 702;
 const LOOK_DOCK_BLUR: usize = 703;
 const LOOK_TINT: usize = 704;
+/// The Windows key alone opens the launcher.
+const LOGO_WIN_KEY: usize = 705;
 /// The glass levels' names, from the most transparent (see `LEVELS`).
 const GLASS_NAMES: [&str; 5] = ["Très transparent", "Transparent", "Équilibré", "Presque opaque", "Opaque"];
 /// The bar at the dock's end that shows the desktop.
@@ -3105,6 +3114,14 @@ fn run_shortcut(action: &str) {
 }
 
 /// Makes the shortcuts kept in the settings work, sent to the dock's window.
+/// Watches the Windows key, or stops, as the option says.
+fn watch_win_key() {
+    let state = APP.with(|app| app.try_borrow().ok().and_then(|a| a.as_ref().map(|a| (a.settings.win_key_launcher, a.surfaces[BAR].hwnd))));
+    if let Some((on, bar)) = state {
+        winkey::set(on, bar);
+    }
+}
+
 fn register_shortcuts() {
     APP.with(|app| {
         if let Ok(app) = app.try_borrow()
@@ -3318,7 +3335,16 @@ fn logo_menu(hwnd: HWND) {
                     })
                     .collect(),
             },
-            ai_settings::PAGE_LIST => ai_settings::list_page(&options),
+            ai_settings::PAGE_LIST => {
+                let mut page = ai_settings::list_page(&options);
+                page.rows.push(panel::Row::Separator);
+                page.rows.push(panel::Row::Action {
+                    id: LOGO_AI_ALERT,
+                    glyph: Some('\u{E7BA}'),
+                    text: if options.ai_alert == 0 { "Alerte de quota : aucune".to_string() } else { format!("Alerte de quota : à {} %", options.ai_alert) },
+                });
+                page
+            }
             PAGE_SCREENS => screens_page(&options),
             PAGE_PROFILES => profiles_page(),
             PAGE_LOOK => look_page(&options),
@@ -3333,25 +3359,36 @@ fn logo_menu(hwnd: HWND) {
             page if (PAGE_KEY_GROUP..PAGE_KEY_GROUP + 8).contains(&page) => shortcuts_page(&options, page - PAGE_KEY_GROUP),
             page if page >= ai_settings::PAGE_ENTRY => ai_settings::entry_page(&options, page - ai_settings::PAGE_ENTRY),
             PAGE_OPTIONS => {
-                let mut rows = vec![
-                    panel::Row::Page { page: PAGE_LOOK, glyph: Some('\u{E790}'), text: "Apparence : verre, flou, teinte".to_string() },
-                    panel::Row::Separator,
-                    panel::Row::Section("Barre".to_string()),
-                    panel::Row::Toggle { id: LOGO_FULL_WIDTH, glyph: Some('\u{E740}'), text: "Sur toute la largeur de l'écran".to_string(), on: logo_full },
-                    panel::Row::Toggle { id: LOGO_BAR_AUTOHIDE, glyph: Some('\u{E8A0}'), text: "Masquer automatiquement la barre".to_string(), on: options.bar_autohide },
-                    panel::Row::Toggle { id: LOGO_BAR_AUTOFOLD, glyph: Some('\u{E73F}'), text: "Réduire automatiquement la barre".to_string(), on: options.bar_autofold },
-                    delay_slider(LOGO_BAR_DELAY, options.bar_hide_delay),
-                    panel::Row::Action { id: LOGO_RESET_ORDER, glyph: Some('\u{E72C}'), text: "Réinitialiser l'ordre de la barre".to_string() },
-                    panel::Row::Page { page: PAGE_SCREENS, glyph: Some('\u{E7F4}'), text: "Écrans de la barre".to_string() },
-                    panel::Row::Separator,
+                let rows = vec![
+                    panel::Row::Page { page: PAGE_LOOK, glyph: Some('\u{E790}'), text: "Apparence et thèmes".to_string() },
+                    panel::Row::Page { page: PAGE_OPT_BAR, glyph: Some('\u{E740}'), text: "Barre".to_string() },
+                    panel::Row::Page { page: PAGE_OPT_DOCK, glyph: Some('\u{E71D}'), text: "Dock".to_string() },
+                    panel::Row::Page { page: PAGE_OPT_WINDOWS, glyph: Some('\u{E782}'), text: "Windows".to_string() },
                     panel::Row::Page { page: ai_settings::PAGE_LIST, glyph: Some('\u{E99A}'), text: "Fournisseurs d'IA".to_string() },
-                    panel::Row::Action {
-                        id: LOGO_AI_ALERT,
-                        glyph: Some('\u{E7BA}'),
-                        text: if options.ai_alert == 0 { "Alerte de quota IA : aucune".to_string() } else { format!("Alerte de quota IA : à {} %", options.ai_alert) },
-                    },
+                    panel::Row::Page { page: PAGE_OPT_WEATHER, glyph: Some('\u{E706}'), text: "Météo".to_string() },
                     panel::Row::Separator,
-                    panel::Row::Section("Taille des icônes du dock".to_string()),
+                    panel::Row::Page { page: PAGE_PROFILES, glyph: Some('\u{E8F1}'), text: "Profils et sauvegarde".to_string() },
+                    panel::Row::Toggle { id: LOGO_UPDATE_CHECK, glyph: Some('\u{E895}'), text: "Rechercher les mises à jour".to_string(), on: options.update_check },
+                ];
+                panel::Page { title: Some("Réglages de Moorlet".to_string()), rows }
+            }
+            PAGE_OPT_BAR => panel::Page {
+                title: Some("Barre".to_string()),
+                rows: vec![
+                    panel::Row::Toggle { id: LOGO_FULL_WIDTH, glyph: Some('\u{E740}'), text: "Sur toute la largeur de l'écran".to_string(), on: logo_full },
+                    panel::Row::Page { page: PAGE_SCREENS, glyph: Some('\u{E7F4}'), text: "Écrans de la barre".to_string() },
+                    panel::Row::Page { page: PAGE_SHOW, glyph: Some('\u{E7B3}'), text: "Éléments affichés".to_string() },
+                    panel::Row::Action { id: LOGO_RESET_ORDER, glyph: Some('\u{E72C}'), text: "Réinitialiser l'ordre".to_string() },
+                    panel::Row::Separator,
+                    panel::Row::Section("Masquage".to_string()),
+                    panel::Row::Toggle { id: LOGO_BAR_AUTOHIDE, glyph: Some('\u{E8A0}'), text: "Masquer automatiquement".to_string(), on: options.bar_autohide },
+                    panel::Row::Toggle { id: LOGO_BAR_AUTOFOLD, glyph: Some('\u{E73F}'), text: "Réduire automatiquement".to_string(), on: options.bar_autofold },
+                    delay_slider(LOGO_BAR_DELAY, options.bar_hide_delay),
+                ],
+            },
+            PAGE_OPT_DOCK => {
+                let mut rows = vec![
+                    panel::Row::Section("Taille des icônes".to_string()),
                     panel::Row::Slider {
                         id: LOGO_DOCK_SIZE,
                         glyph: Some('\u{E71D}'),
@@ -3369,25 +3406,10 @@ fn logo_menu(hwnd: HWND) {
                         range: Some((settings::DOCK_MAGNIFY_MIN as f32, settings::DOCK_MAGNIFY_MAX as f32, " %")),
                         label: None,
                     },
-                    panel::Row::Command {
-                        id: LOGO_THEMES,
-                        glyph: Some('\u{E790}'),
-                        text: "Thèmes…".to_string(),
-                        detail: Some(
-                            options
-                                .theme
-                                .clone()
-                                .or_else(|| options.dock_series.as_deref().map(dock_icons::series_name))
-                                .unwrap_or_else(|| "aucun".to_string()),
-                        ),
-                    },
-                ];
-                rows.extend(vec![
-                    delay_slider(LOGO_DOCK_DELAY, options.dock_hide_delay),
-                    panel::Row::Toggle { id: LOGO_DOCK_SCREEN, glyph: Some('\u{E7F4}'), text: "Seulement les fenêtres de son écran".to_string(), on: options.dock_this_screen },
+                    panel::Row::Separator,
                     panel::Row::Toggle { id: LOGO_DOCK_BADGES, glyph: Some('\u{EA8F}'), text: "Nombre de notifications sur les icônes".to_string(), on: options.dock_badges },
-                    panel::Row::Toggle { id: LOGO_HIDE_TASKBAR, glyph: Some('\u{E75B}'), text: "Remplacer la barre des tâches de Windows".to_string(), on: options.hide_taskbar },
-                ]);
+                    panel::Row::Toggle { id: LOGO_DOCK_SCREEN, glyph: Some('\u{E7F4}'), text: "Seulement les fenêtres de son écran".to_string(), on: options.dock_this_screen },
+                ];
                 // Only while the dock stands in for the taskbar.
                 if options.hide_taskbar {
                     rows.push(panel::Row::Toggle {
@@ -3397,14 +3419,27 @@ fn logo_menu(hwnd: HWND) {
                         on: options.dock_desktop,
                     });
                 }
-                rows.extend(vec![
+                rows.push(panel::Row::Separator);
+                rows.push(panel::Row::Section("Masquage".to_string()));
+                rows.push(delay_slider(LOGO_DOCK_DELAY, options.dock_hide_delay));
+                panel::Page { title: Some("Dock".to_string()), rows }
+            }
+            PAGE_OPT_WINDOWS => panel::Page {
+                title: Some("Windows".to_string()),
+                rows: vec![
+                    panel::Row::Toggle { id: LOGO_HIDE_TASKBAR, glyph: Some('\u{E75B}'), text: "Remplacer la barre des tâches".to_string(), on: options.hide_taskbar },
+                    panel::Row::Toggle {
+                        id: LOGO_WIN_KEY,
+                        glyph: Some('\u{E721}'),
+                        text: "Touche Windows : recherche d'applications".to_string(),
+                        on: options.win_key_launcher,
+                    },
                     panel::Row::Toggle { id: LOGO_AUTOSTART, glyph: Some('\u{E7E8}'), text: "Ouvrir à l'ouverture de session".to_string(), on: autostart::enabled() },
-                    panel::Row::Toggle { id: LOGO_UPDATE_CHECK, glyph: Some('\u{E895}'), text: "Rechercher les mises à jour".to_string(), on: options.update_check },
-                    panel::Row::Page { page: PAGE_PROFILES, glyph: Some('\u{E8F1}'), text: "Profils et sauvegarde".to_string() },
-                    panel::Row::Separator,
-                    panel::Row::Section("Météo".to_string()),
-                    panel::Row::Toggle { id: LOCATION_TOGGLE, glyph: Some('\u{E81D}'), text: "Utiliser ma position".to_string(), on: options.weather_use_location },
-                ]);
+                    panel::Row::Page { page: PAGE_KEYS, glyph: Some('\u{E765}'), text: "Raccourcis clavier".to_string() },
+                ],
+            },
+            PAGE_OPT_WEATHER => {
+                let mut rows = vec![panel::Row::Toggle { id: LOCATION_TOGGLE, glyph: Some('\u{E81D}'), text: "Utiliser ma position".to_string(), on: options.weather_use_location }];
                 if options.weather_use_location && weather::location_access() == weather::LocationAccess::Denied {
                     rows.push(panel::Row::Note("Localisation désactivée dans Windows : ville choisie".to_string()));
                     rows.push(command(LOCATION_SETTINGS, '\u{E713}', "Paramètres de localisation…"));
@@ -3416,7 +3451,7 @@ fn logo_menu(hwnd: HWND) {
                     text: "Ville de la météo…".to_string(),
                     detail: Some(place.unwrap_or_else(|| "aucune".to_string())),
                 });
-                panel::Page { title: Some("Réglages de Moorlet".to_string()), rows }
+                panel::Page { title: Some("Météo".to_string()), rows }
             }
             _ => {
                 let user = std::env::var("USERNAME").unwrap_or_default();
@@ -3586,6 +3621,10 @@ fn logo_toggle(logo_screen: Option<&str>, id: usize) {
             }
             .to_string()
         }),
+        LOGO_WIN_KEY => {
+            change_settings(|s| s.win_key_launcher = !s.win_key_launcher);
+            watch_win_key();
+        }
         LOGO_DOCK_DELAY | LOGO_BAR_DELAY => {
             // By tenths of a second.
             let delay = ((panel::slid() * settings::HIDE_DELAY_MAX as f32 / 100.0).round() * 100.0) as u32;
@@ -3784,7 +3823,10 @@ fn look_page(options: &settings::Settings) -> panel::Page {
         "auto" => "comme Windows",
         _ => "sombre",
     };
+    let theme = options.theme.clone().or_else(|| options.dock_series.as_deref().map(dock_icons::series_name)).unwrap_or_else(|| "aucun".to_string());
     let rows = vec![
+        panel::Row::Command { id: LOGO_THEMES, glyph: Some('\u{E771}'), text: "Thèmes…".to_string(), detail: Some(theme) },
+        panel::Row::Separator,
         panel::Row::Section("Barre".to_string()),
         panel::Row::Action { id: LOOK_BAR_GLASS, glyph: Some('\u{E790}'), text: format!("Verre : {}", glass(options.bar_glass)) },
         panel::Row::Toggle { id: LOOK_BAR_BLUR, glyph: Some('\u{E727}'), text: "Flou derrière la barre".to_string(), on: options.bar_blur },
@@ -3796,7 +3838,7 @@ fn look_page(options: &settings::Settings) -> panel::Page {
         panel::Row::Action { id: LOOK_TINT, glyph: Some('\u{E793}'), text: format!("Teinte : {tint}") },
         panel::Row::Note("Un thème du catalogue règle aussi ces options".to_string()),
     ];
-    panel::Page { title: Some("Apparence".to_string()), rows }
+    panel::Page { title: Some("Apparence et thèmes".to_string()), rows }
 }
 
 /// A slider for the delay before the dock or the bar hides, from 0 to `HIDE_DELAY_MAX`.
@@ -6112,6 +6154,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_CLIPBOARDUPDATE => {
             clipboard::changed();
+            LRESULT(0)
+        }
+        // The Windows key alone (see `winkey`): the launcher stands in for the Start menu.
+        winkey::WM_WIN_ALONE => {
+            run_shortcut("launcher.show");
             LRESULT(0)
         }
         WM_HOTKEY => {

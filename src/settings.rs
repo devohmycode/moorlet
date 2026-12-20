@@ -144,6 +144,8 @@ pub struct Settings {
     /// applied; none once the dock's icons are changed apart from it.
     pub theme: Option<String>,
     pub theme_wallpaper: Option<String>,
+    /// The Windows key pressed alone opens Moorlet's launcher rather than the Start menu.
+    pub win_key_launcher: bool,
 }
 
 /// The hardware readings on the bar until the user chooses: as before they could be chosen.
@@ -221,7 +223,7 @@ fn ai_alert() -> u32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { bar_full_width: false, weather_place: None, weather_use_location: true, ai_usage: true, update_check: true, bar_hidden: Vec::new(), tray_in_chevron: Vec::new(), screens_linked: false, bar_width: None, bar_order: Vec::new(), bar_gaps: Default::default(), dock_icon: dock_icon(), dock_magnify: dock_magnify(), brand_colours: Default::default(), ai_hidden: Vec::new(), ai_order: Vec::new(), ai_profiles: Vec::new(), dock_badges: true, dock_this_screen: false, bar_screens: String::new(), bar_screen: None, bar_autohide: false, bar_autofold: false, screen_bars: Default::default(), bar_thresholds: Default::default(), ai_alert: ai_alert(), ai_alerts_sent: Vec::new(), quiet_until: None, hide_taskbar: false, taskbar_state: None, fahrenheit: false, rate_in_bits: false, alerts: Default::default(), hw_bar: hw_bar(), hw_panel_hidden: Vec::new(), disk_space: false, shortcuts: Default::default(), dock_series: None, dock_icon_choices: Default::default(), dock_desktop: true, dock_hide_delay: dock_hide_delay(), bar_hide_delay: bar_hide_delay(), dock_glass: glass(), bar_glass: glass(), dock_blur: true, bar_blur: true, tint: tint(), theme: None, theme_wallpaper: None }
+        Settings { bar_full_width: false, weather_place: None, weather_use_location: true, ai_usage: true, update_check: true, bar_hidden: Vec::new(), tray_in_chevron: Vec::new(), screens_linked: false, bar_width: None, bar_order: Vec::new(), bar_gaps: Default::default(), dock_icon: dock_icon(), dock_magnify: dock_magnify(), brand_colours: Default::default(), ai_hidden: Vec::new(), ai_order: Vec::new(), ai_profiles: Vec::new(), dock_badges: true, dock_this_screen: false, bar_screens: String::new(), bar_screen: None, bar_autohide: false, bar_autofold: false, screen_bars: Default::default(), bar_thresholds: Default::default(), ai_alert: ai_alert(), ai_alerts_sent: Vec::new(), quiet_until: None, hide_taskbar: false, taskbar_state: None, fahrenheit: false, rate_in_bits: false, alerts: Default::default(), hw_bar: hw_bar(), hw_panel_hidden: Vec::new(), disk_space: false, shortcuts: Default::default(), dock_series: None, dock_icon_choices: Default::default(), dock_desktop: true, dock_hide_delay: dock_hide_delay(), bar_hide_delay: bar_hide_delay(), dock_glass: glass(), bar_glass: glass(), dock_blur: true, bar_blur: true, tint: tint(), theme: None, theme_wallpaper: None, win_key_launcher: false }
     }
 }
 
