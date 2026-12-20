@@ -28,6 +28,7 @@ mod dock_icons;
 mod desktop_icons;
 mod dock_anchor;
 mod single;
+mod clock;
 mod vistalet;
 mod winkey;
 mod vistalet_window;
@@ -404,6 +405,8 @@ struct App {
     /// The bottom of the main screen's work area when the dock last looked (see
     /// `follow_work_area`).
     work_bottom: i32,
+    /// The dock clock's hands, while the clock is shown.
+    clock: Option<clock::Clock>,
     surfaces: Vec<Surface>,
     geometry: DockGeometry,
     icons: Vec<DockIcon>,
@@ -621,6 +624,7 @@ fn main() -> Result<()> {
             autohide: true,
             dock_fullscreen: false,
             work_bottom: work.bottom,
+            clock: None,
             // A moment to see the dock at start before it first slides away.
             pointer_seen: Instant::now() + Duration::from_millis(1500),
         });
@@ -1510,11 +1514,35 @@ fn rebuild_dock(app: &mut App) -> Result<()> {
     // the largest dock and the largest growth, so a change of either reuses them.
     let largest = DockGeometry::new(app.scale, settings::DOCK_ICON_MAX, settings::DOCK_MAGNIFY_MAX, 1, None, false);
     let size = (largest.icon * largest.peak).round() as i32;
-    let entries: Vec<(String, bool)> =
+    let mut entries: Vec<(String, bool)> =
         app.pinned.iter().map(|p| (p.clone(), true)).chain(app.unpinned.iter().map(|p| (p.clone(), false))).collect();
+    // The clock, when shown, at the dock's end.
+    let clock_series = app.settings.dock_series.as_deref().filter(|_| app.settings.dock_clock_theme).map(std::path::Path::new);
+    let clock_style = app.settings.dock_clock.then(|| clock::style(clock_series));
+    if clock_style.is_some() {
+        entries.push((clock::ITEM.to_string(), false));
+    }
     let mut shown = Vec::new();
     for (path, pinned) in entries {
         let key = path.to_lowercase();
+        if let Some(style) = clock_style.as_ref().filter(|_| path == clock::ITEM) {
+            if !app.icon_cache.contains_key(&key) {
+                // The series' dial, else Moorlet's.
+                let digital = app.settings.dock_clock_digital;
+                let face = style.face.as_ref().and_then(|file| dock_icons::pixels(file, size).ok()).unwrap_or_else(|| clock::drawn_face(size, !digital));
+                match app.painter.surface_with(face, size) {
+                    Ok(surface) => {
+                        app.icon_cache.insert(key.clone(), surface);
+                    }
+                    Err(e) => {
+                        eprintln!("clock: {e}");
+                        continue;
+                    }
+                }
+            }
+            shown.push((path, pinned, clock::NAME.to_string(), app.icon_cache[&key].clone()));
+            continue;
+        }
         if !app.icon_cache.contains_key(&key) {
             let shown = app.name_cache.entry(key.clone()).or_insert_with(|| apps::display_name(&path)).clone();
             // The series' icon or the one chosen, else (none, or unreadable) the application's own.
@@ -1568,10 +1596,25 @@ fn rebuild_dock(app: &mut App) -> Result<()> {
     }
 
     let d = g.dot;
+    app.clock = None;
     for (path, pinned, name, surface) in shown {
         let visual = app.compositor.CreateSpriteVisual()?;
         visual.SetBrush(&app.compositor.CreateSurfaceBrushWithSurface(&surface)?)?;
         children.InsertAtTop(&visual)?;
+        // The clock's hands, or its figures, over its dial.
+        if path == clock::ITEM
+            && let Some(style) = &clock_style
+        {
+            let made = if app.settings.dock_clock_digital {
+                clock::attach_digits(&app.compositor, &app.painter, &visual, style).map(clock::Clock::Digits)
+            } else {
+                clock::attach(&app.compositor, &visual, style).map(clock::Clock::Hands)
+            };
+            match made {
+                Ok(face) => app.clock = Some(face),
+                Err(e) => eprintln!("clock: {e}"),
+            }
+        }
 
         let circle = app.compositor.CreateEllipseGeometry()?;
         circle.SetCenter(Vector2 { X: d / 2.0, Y: d / 2.0 })?;
@@ -1745,7 +1788,7 @@ fn on_context_menu(hwnd: HWND, lparam: LPARAM) {
         let at = POINT { x: dock.left + icon.centre.round() as i32, y: dock.top + icon.top.round() as i32 - (8.0 * app.scale).round() as i32 };
         Some((icon.path.clone(), icon.key.clone(), icon.name.clone(), icon.pinned, at))
     });
-    let Some((path, key, name, pinned, at)) = picked else {
+    let Some((path, key, name, pinned, at)) = picked.filter(|p| p.0 != clock::ITEM) else {
         logo_menu_from_dock(hwnd, x);
         return;
     };
@@ -3069,6 +3112,23 @@ const LOOK_DESKTOP_ICONS: usize = 706;
 /// The bar and the dock shown at all.
 const LOGO_BAR_ENABLED: usize = 707;
 const LOGO_DOCK_ENABLED: usize = 708;
+/// The clock at the dock's end.
+const LOGO_DOCK_CLOCK: usize = 709;
+/// The clock takes the theme's dial (an analog variant per theme) or Moorlet's.
+const LOGO_DOCK_CLOCK_THEME: usize = 716;
+/// The clock in figures rather than with hands.
+const LOGO_DOCK_CLOCK_DIGITAL: usize = 717;
+/// « Réinitialiser » at the end of an options page: this plus the page's place in `RESET_PAGES`.
+const LOGO_RESET: usize = 710;
+/// The options pages that can be set back to their defaults, and the name each is asked by.
+const RESET_PAGES: [(usize, &str); 5] =
+    [(PAGE_LOOK, "de l'apparence"), (PAGE_OPT_BAR, "de la barre"), (PAGE_OPT_DOCK, "du dock"), (PAGE_OPT_WINDOWS, "de Windows"), (PAGE_OPT_WEATHER, "de la météo")];
+
+/// The « Réinitialiser » line of options page `page`, after a separator.
+fn reset_rows(page: usize) -> [panel::Row; 2] {
+    let k = RESET_PAGES.iter().position(|(p, _)| *p == page).unwrap_or(0);
+    [panel::Row::Separator, panel::Row::Action { id: LOGO_RESET + k, glyph: Some('\u{E777}'), text: "Réinitialiser".to_string() }]
+}
 /// The glass levels' names, from the most transparent (see `LEVELS`).
 const GLASS_NAMES: [&str; 5] = ["Très transparent", "Transparent", "Équilibré", "Presque opaque", "Opaque"];
 /// The bar at the dock's end that shows the desktop.
@@ -3503,7 +3563,10 @@ fn logo_menu(hwnd: HWND) {
                         panel::Row::Toggle { id: LOGO_BAR_AUTOFOLD, glyph: Some('\u{E73F}'), text: "Réduire automatiquement".to_string(), on: options.bar_autofold }
                     },
                     delay_slider(LOGO_BAR_DELAY, options.bar_hide_delay),
-                ],
+                ]
+                .into_iter()
+                .chain(reset_rows(PAGE_OPT_BAR))
+                .collect(),
             },
             PAGE_OPT_DOCK => {
                 let mut rows = vec![
@@ -3530,6 +3593,9 @@ fn logo_menu(hwnd: HWND) {
                     panel::Row::Separator,
                     panel::Row::Toggle { id: LOGO_DOCK_BADGES, glyph: Some('\u{EA8F}'), text: "Nombre de notifications sur les icônes".to_string(), on: options.dock_badges },
                     panel::Row::Toggle { id: LOGO_DOCK_SCREEN, glyph: Some('\u{E7F4}'), text: "Seulement les fenêtres de son écran".to_string(), on: options.dock_this_screen },
+                    panel::Row::Toggle { id: LOGO_DOCK_CLOCK, glyph: Some('\u{E917}'), text: "Horloge au bout du dock".to_string(), on: options.dock_clock },
+                    panel::Row::Toggle { id: LOGO_DOCK_CLOCK_THEME, glyph: Some('\u{E790}'), text: "Cadran du thème".to_string(), on: options.dock_clock_theme },
+                    panel::Row::Toggle { id: LOGO_DOCK_CLOCK_DIGITAL, glyph: Some('\u{E8EF}'), text: "Affichage numérique".to_string(), on: options.dock_clock_digital },
                     panel::Row::Toggle { id: LOGO_DOCK_ANCHOR, glyph: Some('\u{E8A9}'), text: "Ancré en bas de l'écran".to_string(), on: options.dock_anchored },
                     panel::Row::Note("Sa place est réservée : les fenêtres agrandies s'arrêtent au-dessus".to_string()),
                 ];
@@ -3545,6 +3611,7 @@ fn logo_menu(hwnd: HWND) {
                 rows.push(panel::Row::Separator);
                 rows.push(panel::Row::Section("Masquage".to_string()));
                 rows.push(delay_slider(LOGO_DOCK_DELAY, options.dock_hide_delay));
+                rows.extend(reset_rows(PAGE_OPT_DOCK));
                 panel::Page { title: Some("Dock".to_string()), rows }
             }
             PAGE_OPT_WINDOWS => panel::Page {
@@ -3559,7 +3626,10 @@ fn logo_menu(hwnd: HWND) {
                     },
                     panel::Row::Toggle { id: LOGO_AUTOSTART, glyph: Some('\u{E7E8}'), text: "Ouvrir à l'ouverture de session".to_string(), on: autostart::enabled() },
                     panel::Row::Page { page: PAGE_KEYS, glyph: Some('\u{E765}'), text: "Raccourcis clavier".to_string() },
-                ],
+                ]
+                .into_iter()
+                .chain(reset_rows(PAGE_OPT_WINDOWS))
+                .collect(),
             },
             PAGE_OPT_WEATHER => {
                 let mut rows = vec![panel::Row::Toggle { id: LOCATION_TOGGLE, glyph: Some('\u{E81D}'), text: "Utiliser ma position".to_string(), on: options.weather_use_location }];
@@ -3574,6 +3644,7 @@ fn logo_menu(hwnd: HWND) {
                     text: "Ville de la météo…".to_string(),
                     detail: Some(place.unwrap_or_else(|| "aucune".to_string())),
                 });
+                rows.extend(reset_rows(PAGE_OPT_WEATHER));
                 panel::Page { title: Some("Météo".to_string()), rows }
             }
             _ => {
@@ -3776,6 +3847,22 @@ fn logo_toggle(logo_screen: Option<&str>, id: usize) {
             watch_win_key();
         }
         LOGO_BAR_ENABLED | LOGO_DOCK_ENABLED => set_shown(id == LOGO_BAR_ENABLED),
+        LOGO_DOCK_CLOCK => change_dock(|s| {
+            s.dock_clock = !s.dock_clock;
+            true
+        }),
+        LOGO_DOCK_CLOCK_THEME | LOGO_DOCK_CLOCK_DIGITAL => {
+            change_settings(|s| {
+                if id == LOGO_DOCK_CLOCK_THEME {
+                    s.dock_clock_theme = !s.dock_clock_theme;
+                } else {
+                    s.dock_clock_digital = !s.dock_clock_digital;
+                }
+            });
+            // The dial is drawn again.
+            refresh_dock_icons();
+        }
+        id if (LOGO_RESET..LOGO_RESET + RESET_PAGES.len()).contains(&id) => reset_page(RESET_PAGES[id - LOGO_RESET]),
         LOOK_DESKTOP_ICONS => {
             change_settings(|s| s.desktop_icons = !s.desktop_icons);
             sync_desktop_icons(true);
@@ -3999,7 +4086,10 @@ fn look_page(options: &settings::Settings) -> panel::Page {
         panel::Row::Separator,
         panel::Row::Action { id: LOOK_TINT, glyph: Some('\u{E793}'), text: format!("Teinte : {tint}") },
         panel::Row::Note("Un thème du catalogue règle aussi ces options".to_string()),
-    ];
+    ]
+    .into_iter()
+    .chain(reset_rows(PAGE_LOOK))
+    .collect();
     panel::Page { title: Some("Apparence et thèmes".to_string()), rows }
 }
 
@@ -4125,6 +4215,111 @@ fn sync_desktop_icons(asked: bool) {
         }
         Err(e) => eprintln!("desktop icons: {e}"),
         Ok(_) => {}
+    }
+}
+
+/// Sets the options of page `page` (named `name` in the question) back to their defaults, once
+/// the user agrees, and applies them.
+fn reset_page((page, name): (usize, &str)) {
+    let question = HSTRING::from(format!("Remettre les réglages {name} à leurs valeurs de départ ?"));
+    if unsafe { MessageBoxW(None, &question, w!("Moorlet"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST) } != IDOK {
+        return;
+    }
+    let d = settings::Settings::default();
+    match page {
+        PAGE_LOOK => {
+            change_look(|s| {
+                (s.bar_glass, s.dock_glass, s.bar_blur, s.dock_blur) = (d.bar_glass, d.dock_glass, d.bar_blur, d.dock_blur);
+                s.tint = d.tint.clone();
+                s.desktop_icons = d.desktop_icons;
+            });
+            // The dock's own icons back (the desktop's too); the wallpaper stays.
+            set_dock_icons_only(None);
+            watch_desktop();
+        }
+        PAGE_OPT_BAR => {
+            APP.with(|app| {
+                let Ok(mut app) = app.try_borrow_mut() else { return };
+                let Some(app) = app.as_mut() else { return };
+                let s = &mut app.settings;
+                s.bar_enabled = d.bar_enabled;
+                s.bar_full_width = d.bar_full_width;
+                s.bar_autohide = d.bar_autohide;
+                s.bar_autofold = d.bar_autofold;
+                s.bar_hide_delay = d.bar_hide_delay;
+                s.bar_width = d.bar_width;
+                s.bar_hidden = d.bar_hidden.clone();
+                s.bar_order = d.bar_order.clone();
+                s.bar_gaps = d.bar_gaps.clone();
+                s.bar_screens = d.bar_screens.clone();
+                s.bar_screen = d.bar_screen.clone();
+                s.screen_bars = d.screen_bars.clone();
+                settings::save(&app.settings);
+                let _ = bars::turn_on(app);
+                if let Err(e) = set_bar_mode(app, d.bar_full_width) {
+                    eprintln!("bar: {e}");
+                }
+            });
+            refresh_bar(true);
+        }
+        PAGE_OPT_DOCK => {
+            APP.with(|app| {
+                let Ok(mut app) = app.try_borrow_mut() else { return };
+                let Some(app) = app.as_mut() else { return };
+                let s = &mut app.settings;
+                s.dock_enabled = d.dock_enabled;
+                s.dock_icon = d.dock_icon;
+                s.dock_magnify = d.dock_magnify;
+                s.dock_badges = d.dock_badges;
+                s.dock_this_screen = d.dock_this_screen;
+                s.dock_anchored = d.dock_anchored;
+                s.dock_desktop = d.dock_desktop;
+                s.dock_hide_delay = d.dock_hide_delay;
+                s.dock_clock = d.dock_clock;
+                s.dock_clock_theme = d.dock_clock_theme;
+                s.dock_clock_digital = d.dock_clock_digital;
+                settings::save(&app.settings);
+                app.pointer_seen = Instant::now();
+                let _ = show_dock(app);
+                // Its strip, if it was anchored, goes back to the windows.
+                relay_dock(app);
+                update_badges(app);
+            });
+            sync_dock(true, true);
+        }
+        PAGE_OPT_WINDOWS => {
+            APP.with(|app| {
+                let Ok(mut app) = app.try_borrow_mut() else { return };
+                let Some(app) = app.as_mut() else { return };
+                let s = &mut app.settings;
+                s.win_key_launcher = d.win_key_launcher;
+                s.shortcuts = d.shortcuts.clone();
+                if s.hide_taskbar != d.hide_taskbar {
+                    s.hide_taskbar = d.hide_taskbar;
+                    if s.hide_taskbar {
+                        apply_taskbar(s);
+                    } else {
+                        give_taskbar_back(s);
+                    }
+                }
+                settings::save(&app.settings);
+                // The desktop's bar comes and goes with the taskbar.
+                relay_dock(app);
+            });
+            watch_win_key();
+            register_shortcuts();
+        }
+        PAGE_OPT_WEATHER => APP.with(|app| {
+            let Ok(mut app) = app.try_borrow_mut() else { return };
+            let Some(app) = app.as_mut() else { return };
+            app.settings.weather_use_location = d.weather_use_location;
+            app.settings.weather_place = d.weather_place.clone();
+            app.settings.fahrenheit = d.fahrenheit;
+            settings::save(&app.settings);
+            weather::set_place(None);
+            weather::set_use_location(d.weather_use_location);
+        }),
+        _ => {}
     }
 }
 
@@ -6155,7 +6350,8 @@ fn press_dock(hwnd: HWND, lparam: LPARAM) {
         }
         icon_at(app, x).map(|i| app.icons[i].path.clone())
     });
-    let Some(path) = path else { return };
+    // The clock stays at the dock's end.
+    let Some(path) = path.filter(|p| p != clock::ITEM) else { return };
     DOCK_DRAG.with(|d| *d.borrow_mut() = Some(DockDrag { start_x: x, path, moving: false }));
     unsafe { SetCapture(hwnd) };
 }
@@ -6279,6 +6475,11 @@ fn on_click(lparam: LPARAM) {
         Some((icon.path.clone(), icon.key.clone(), icon.visual.clone(), app.compositor.clone(), icon.name.clone(), dock, above))
     });
     let Some((path, key, visual, compositor, name, dock, above)) = picked else { return };
+    // The clock opens Windows' Clock.
+    if path == clock::ITEM {
+        launch(clock::OPENS);
+        return;
+    }
 
     // A pinned folder shows its newest files above its icon rather than opening.
     if let Some(at) = above
@@ -6533,6 +6734,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 {
                     follow_work_area(app);
                     attention_tick(app);
+                    // The clock: its hands set on the time again now and then (a sleep, a change of
+                    // time), its figures each minute.
+                    if let Some(face) = app.clock.as_mut() {
+                        face.tick(&app.compositor, &app.painter, false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        // The system's time changed: the clock's hands follow at once.
+        WM_TIMECHANGE => {
+            APP.with(|app| {
+                if let Ok(mut app) = app.try_borrow_mut()
+                    && let Some(app) = app.as_mut()
+                    && let Some(face) = app.clock.as_mut()
+                {
+                    face.tick(&app.compositor, &app.painter, true);
                 }
             });
             LRESULT(0)

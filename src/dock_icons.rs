@@ -182,7 +182,7 @@ pub fn names(dir: &Path) -> Vec<String> {
 
 /// Icon `name` of series `dir`: its picture (in the `PNG` folder, or beside the icons when the
 /// series is a folder of pictures), sharper when the dock enlarges it, else its `.ico`.
-fn file(dir: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn file(dir: &Path, name: &str) -> Option<PathBuf> {
     [dir.join("PNG").join(format!("{name}.png")), dir.join(format!("{name}.png")), dir.join(format!("{name}.ico"))]
         .into_iter()
         .find(|p| p.is_file())
