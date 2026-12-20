@@ -66,6 +66,8 @@ pub struct Preview {
     checked_at: Instant,
     /// The windows the application had when the plate was built, sorted.
     listed: Vec<isize>,
+    /// The icon just clicked: its previews, and its name, wait until the pointer has left it.
+    pub quiet: Option<usize>,
 }
 
 impl Preview {
@@ -82,7 +84,7 @@ impl Preview {
         highlight.Shapes()?.Append(&shape)?;
         highlight.SetOpacity(0.0)?;
         surface.root.Children()?.InsertAtTop(&highlight)?;
-        Ok(Preview { surface, highlight, highlight_shape, labels: Vec::new(), items: Vec::new(), icon: None, pending: None, left_at: None, checked_at: Instant::now(), listed: Vec::new() })
+        Ok(Preview { surface, highlight, highlight_shape, labels: Vec::new(), items: Vec::new(), icon: None, pending: None, left_at: None, checked_at: Instant::now(), listed: Vec::new(), quiet: None })
     }
 }
 
@@ -130,7 +132,12 @@ pub fn tick(app: &mut App) {
         }
     }
     let hovered = app.hovered.filter(|&i| app.icons.get(i).is_some_and(|icon| icon.running));
+    // Clicked, an icon shows no previews until the pointer has left it.
+    if app.preview.quiet.is_some() && app.preview.quiet != app.hovered {
+        app.preview.quiet = None;
+    }
     match hovered {
+        Some(i) if app.preview.quiet == Some(i) => {}
         Some(i) => {
             app.preview.left_at = None;
             if app.preview.icon == Some(i) {
@@ -354,13 +361,17 @@ pub fn hide(app: &mut App) {
     }
 }
 
-/// Hides the previews, from outside (a click on the dock).
+/// Hides the previews, from outside (a click on the dock): the icon under the pointer shows
+/// none again until the pointer has left it.
 pub fn dismiss() {
     APP.with(|app| {
         if let Ok(mut app) = app.try_borrow_mut()
             && let Some(app) = app.as_mut()
         {
             hide(app);
+            crate::hide_tooltip(app);
+            app.preview.pending = None;
+            app.preview.quiet = app.hovered;
         }
     });
 }

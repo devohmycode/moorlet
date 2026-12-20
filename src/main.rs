@@ -474,7 +474,13 @@ thread_local! {
     static LAST_PANEL_ITEM: Cell<Option<bar::Item>> = const { Cell::new(None) };
     /// Where the next bar panel opens instead, above that point: the logo menu opened from the dock.
     static PANEL_ABOVE: Cell<Option<POINT>> = const { Cell::new(None) };
+    /// The applications quit from the dock's menu (by key), and when: the dock drops their icon
+    /// as soon as their windows are gone, even while the pointer is on it.
+    static QUITTING: std::cell::RefCell<Vec<(String, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// How long an application quit from the dock is waited for before the dock forgets it.
+const QUIT_WAIT: Duration = Duration::from_secs(15);
 
 fn main() -> Result<()> {
     // A restart (see `restart`) names the previous run, which must be gone before this one owns the screen's strip, the shortcuts and the taskbar.
@@ -1407,6 +1413,16 @@ fn sync_dock(mut force: bool, animate: bool) {
     running::set_dock_screen(screen);
     let open = running::open_apps();
     let open_items = running::open_app_items();
+    // An application quit from the dock's menu whose windows are gone: its icon goes now.
+    let quit_done = QUITTING.with(|q| {
+        let mut q = q.borrow_mut();
+        let before = q.len();
+        q.retain(|(key, at)| open.contains(key) && at.elapsed() < QUIT_WAIT);
+        q.len() < before
+    });
+    if quit_done {
+        force = true;
+    }
     APP.with(|app| {
         let Ok(mut app) = app.try_borrow_mut() else { return };
         let Some(app) = app.as_mut() else { return };
@@ -1855,6 +1871,8 @@ fn on_context_menu(hwnd: HWND, lparam: LPARAM) {
                     let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
+            // Its icon leaves the dock as soon as its windows are gone, pointer on the dock or not.
+            QUITTING.with(|q| q.borrow_mut().push((key.clone(), Instant::now())));
         }
         id if (CMD_RECENT..CMD_RECENT + RECENT_SHOWN).contains(&id) => {
             if let Some(file) = recent_files.get(id - CMD_RECENT) {
@@ -5795,6 +5813,8 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
             }
             // The windows' previews stand in for the name.
             Some(_) if app.preview.icon.is_some() => hide_tooltip(app),
+            // Just clicked: no name until the pointer has left the icon.
+            Some(i) if app.preview.quiet == Some(i) => hide_tooltip(app),
             Some(i) => {
                 let fresh = changed || was_bar || !unsafe { IsWindowVisible(app.tip.surface.hwnd) }.as_bool();
                 if fresh {
