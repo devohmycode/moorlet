@@ -3813,10 +3813,14 @@ fn logo_command(hwnd: HWND, id: usize) {
         LOGO_LAUNCHER => launcher::show(hwnd),
         LOGO_UPDATE => {
             if let Some(r) = update::pending() {
-                if !update::installed_here() {
-                    // A copy not installed by the installer (a build) opens the release page instead.
-                    launch(&r.page);
-                } else if confirm(&format!("Installer Moorlet {} ? Moorlet va se fermer quelques secondes, puis se rouvrir.", r.version)) {
+                // A copy not installed by the installer (a build) is closed by it too: the
+                // installed Moorlet, up to date, starts in its place.
+                let question = if update::installed_here() {
+                    format!("Installer Moorlet {} ? Moorlet va se fermer quelques secondes, puis se rouvrir.", r.version)
+                } else {
+                    format!("Installer Moorlet {} ? Cette copie, qui n'est pas installée, va se fermer ; le Moorlet installé, à jour, démarrera à sa place.", r.version)
+                };
+                if confirm(&question) {
                     update::install();
                 }
             }
