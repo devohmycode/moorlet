@@ -54,10 +54,19 @@ pub struct Status {
     quiet: bool,
     /// The weather where the user chose: a Segoe UI Symbol glyph and the temperature (see `weather`).
     weather: Option<(char, i32)>,
+    /// The audio visualizer's bars, shown in place of the music item's note while music plays.
+    spectrum: Option<String>,
+    /// The Tools item: its glyph (busy while an operation runs) and its badge's count (see `tools`).
+    tools: Option<(char, u32)>,
     /// What is playing: whether it plays, and its title and artist (see `media`).
     media: Option<(bool, String)>,
     /// Claude Code's and Codex's session limits used: each tool's mark and percentage (see `ai`).
     ai: Vec<(char, u8)>,
+    /// The virtual desktops' chips, in the desktops' order; empty (the group hidden) with fewer
+    /// than two desktops (see `desktops`).
+    desktops: Vec<String>,
+    /// The desktop in front, by its index in `desktops`; none when Windows does not say.
+    desktop: Option<usize>,
     /// The notification-area applications that get a cell, by their index in the caller's list
     /// (filled in by the caller, which draws their icons over the cells).
     pub tray: Vec<usize>,
@@ -88,10 +97,14 @@ pub enum Item {
     Weather,
     /// What is playing: a menu with play/pause, previous and next.
     Media,
+    /// A virtual desktop, by its index: a click goes to it, the wheel to the one before or after.
+    Desktop(usize),
     /// The AI tools' plan limits: a menu with each window.
     Ai,
     /// Wireless devices' batteries: a menu naming each device.
     Devices,
+    /// Moorlet's tools: a panel with the file shelf, notes, the calculator… (see `tools`).
+    Tools,
     Keyboard,
     Network,
     Sound,
@@ -104,7 +117,7 @@ pub enum Item {
 
 /// The groups of items on the bar's right, in their order by default. The user can move each
 /// group as a whole (see `effective_order`).
-const GROUPS: [&str; 13] = ["tray", "media", "ai", "hardware", "devices", "weather", "keyboard", "network", "display", "sound", "battery", "notifications", "clock"];
+const GROUPS: [&str; 15] = ["tray", "media", "desktops", "ai", "hardware", "devices", "weather", "tools", "keyboard", "network", "display", "sound", "battery", "notifications", "clock"];
 
 /// The group an item of the bar's right belongs to; `None` for the logo and the application in
 /// front, which stay on the left.
@@ -113,10 +126,12 @@ pub fn group(item: Item) -> Option<&'static str> {
         Item::Logo | Item::App => return None,
         Item::Tray(_) | Item::TrayMore => "tray",
         Item::Media => "media",
+        Item::Desktop(_) => "desktops",
         Item::Ai => "ai",
         Item::Hardware => "hardware",
         Item::Devices => "devices",
         Item::Weather => "weather",
+        Item::Tools => "tools",
         Item::Keyboard => "keyboard",
         Item::Network => "network",
         Item::Display => "display",
@@ -155,7 +170,11 @@ const DISPLAY: char = '\u{E7F4}';
 
 pub fn read_status() -> Status {
     let ai_cells = ai_text(&crate::ai::current());
+    let d = crate::desktops::read();
+    let several = d.names.len() >= 2;
     Status {
+        desktops: if several { d.names.iter().enumerate().map(|(i, name)| crate::desktops::label(i, name, Some(i) == d.current)).collect() } else { Vec::new() },
+        desktop: if several { d.current } else { None },
         keyboard: keyboard_language(),
         network: network_glyph(),
         sound: sound_glyph(),
@@ -178,6 +197,8 @@ pub fn read_status() -> Status {
         unread: crate::notifications::unread(),
         quiet: crate::notifications::quiet(),
         weather: crate::weather::current().map(|w| (w.glyph, w.temperature.round() as i32)),
+        tools: Some(crate::tools::status()),
+        spectrum: crate::visualizer::spectrum(),
         media: crate::media::current().map(|m| {
             let text = if m.artist.is_empty() { m.title } else { format!("{} — {}", m.title, m.artist) };
             (m.playing, text)
@@ -192,6 +213,14 @@ pub fn read_status() -> Status {
 }
 
 impl Status {
+    /// The visualizer's new bars; whether they changed what the bar shows.
+    pub fn set_spectrum(&mut self, bars: Option<String>) -> bool {
+        let shown = self.media.as_ref().is_some_and(|m| m.0);
+        let changed = self.spectrum != bars;
+        self.spectrum = bars;
+        changed && shown
+    }
+
     /// Leaves out the parts named in `hidden` (tray, hardware, devices, weather, media).
     pub fn hide(&mut self, hidden: &[String]) {
         for key in hidden {
@@ -204,6 +233,7 @@ impl Status {
                 "devices" => self.devices.clear(),
                 "weather" => self.weather = None,
                 "media" => self.media = None,
+                "desktops" => self.desktops.clear(),
                 "display" => self.display = false,
                 other => self.left_out.push(other.to_string()),
             }
@@ -406,7 +436,7 @@ fn battery_low() -> bool {
 /// The Windows panel or page an item opens; `None` for the logo and the application, which open menus.
 pub fn action(item: Item) -> Option<&'static str> {
     match item {
-        Item::Logo | Item::App | Item::Tray(_) | Item::TrayMore | Item::Devices | Item::Weather | Item::Media | Item::Ai | Item::Network | Item::Notifications => None,
+        Item::Logo | Item::App | Item::Tray(_) | Item::TrayMore | Item::Devices | Item::Weather | Item::Media | Item::Desktop(_) | Item::Ai | Item::Network | Item::Notifications | Item::Tools => None,
         Item::Display => Some("ms-settings:display"),
         Item::Hardware => Some("taskmgr.exe"),
         Item::Keyboard => Some("ms-settings:keyboard"),
@@ -480,8 +510,17 @@ pub fn paint(
     if let Some((playing, text)) = &status.media {
         // A note while it plays, the pause sign while paused; a long title cut short.
         let glyph = if *playing { '\u{EC4F}' } else { '\u{E769}' };
+        // The visualizer's bars, while it plays, in place of the note.
+        let lead = match &status.spectrum {
+            Some(bars) if *playing => bars.clone(),
+            _ => glyph.to_string(),
+        };
         let text: String = if text.chars().count() > 36 { text.chars().take(35).chain(std::iter::once('…')).collect() } else { text.clone() };
-        right.push((Item::Media, format!("{glyph}  {text}"), &small_font, false));
+        right.push((Item::Media, format!("{lead}  {text}"), &small_font, false));
+    }
+    // One chip per virtual desktop: a square cell for a number, the text's width for a name.
+    for (i, text) in status.desktops.iter().enumerate() {
+        right.push((Item::Desktop(i), text.clone(), &small_font, text.chars().all(|c| c.is_ascii_digit())));
     }
     // Each AI tool and each device gets a cell of its own, for its own colour.
     for (glyph, percent) in &status.ai {
@@ -496,6 +535,9 @@ pub fn paint(
     }
     if let Some((glyph, temperature)) = status.weather {
         right.push((Item::Weather, format!("{glyph} {temperature} °"), &small_font, false));
+    }
+    if let Some((glyph, _)) = status.tools {
+        right.push((Item::Tools, glyph.to_string(), &icon_font, true));
     }
     right.extend([
         (Item::Keyboard, status.keyboard.clone(), &small_font, false),
@@ -574,7 +616,7 @@ pub fn paint(
     let min_name = if left.len() > 1 { 120.0 * scale } else { 0.0 };
     let logo = left[0].2;
     // Then the hardware readings, what is playing, and the AI tools' limits.
-    let order: [fn(Item) -> bool; 4] = [|i| matches!(i, Item::Tray(_)), |i| i == Item::Hardware, |i| i == Item::Media, |i| i == Item::Ai];
+    let order: [fn(Item) -> bool; 5] = [|i| matches!(i, Item::Tray(_)), |i| i == Item::Hardware, |i| i == Item::Media, |i| i == Item::Ai, |i| matches!(i, Item::Desktop(_))];
     for gives_way in order {
         while sum(&right) > width - 2.0 * edge - logo - min_name - pad
             && let Some(first) = right.iter().position(|l| gives_way(l.0))
@@ -629,6 +671,8 @@ pub fn paint(
     painter.draw(surface, |dc, origin| unsafe {
         let brush = dc.CreateSolidColorBrush(&ink, None)?;
         let glow = dc.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.14, ..ink }, None)?;
+        let chip = dc.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.22, ..ink }, None)?;
+        let dim = dc.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.55, ..ink }, None)?;
         // The n-th device and AI cells show the n-th level of their list.
         let (mut device, mut tool) = (0usize, 0usize);
         for (item, layout, x, w) in &placed {
@@ -644,12 +688,19 @@ pub fn paint(
                 Item::Battery if status.battery_low => Some(Tone::Bad),
                 _ => None,
             };
+            let behind = matches!(item, Item::Desktop(i) if Some(*i) != status.desktop);
             let toned = match tone {
                 Some(t) => Some(dc.CreateSolidColorBrush(&tone_colour(t, ink), None)?),
                 None => None,
             };
-            let brush = toned.as_ref().unwrap_or(&brush);
+            let brush = if behind { &dim } else { toned.as_ref().unwrap_or(&brush) };
             let left = origin.X + x;
+            // The desktop in front: a filled chip behind its text.
+            if matches!(item, Item::Desktop(i) if Some(*i) == status.desktop) {
+                let inset = 5.0 * scale;
+                let r = D2D_RECT_F { left, top: origin.Y + inset, right: left + w, bottom: origin.Y + height - inset };
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0 * scale, radiusY: 6.0 * scale }, &chip);
+            }
             if hover == Some(*item) {
                 let inset = 5.0 * scale;
                 let r = D2D_RECT_F { left, top: origin.Y + inset, right: left + w, bottom: origin.Y + height - inset };
@@ -664,13 +715,18 @@ pub fn paint(
             }
             dc.DrawTextLayout(Vector2 { X: left, Y: origin.Y }, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             // Unread notifications: a red badge with their number at the bell's top right.
-            if *item == Item::Notifications && status.unread > 0 {
+            let count = match item {
+                Item::Notifications => status.unread,
+                Item::Tools => status.tools.map_or(0, |t| t.1),
+                _ => 0,
+            };
+            if count > 0 {
                 let r = 7.0 * scale;
                 let centre = Vector2 { X: left + w * 0.66, Y: origin.Y + height * 0.32 };
                 let red = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.91, g: 0.07, b: 0.14, a: 1.0 }, None)?;
                 let ellipse = D2D1_ELLIPSE { point: centre, radiusX: r, radiusY: r };
                 dc.FillEllipse(&ellipse, &red);
-                let count = if status.unread > 9 { "9+".to_string() } else { status.unread.to_string() };
+                let count = if count > 9 { "9+".to_string() } else { count.to_string() };
                 let utf16: Vec<u16> = count.encode_utf16().collect();
                 let badge = dwrite.CreateTextLayout(&utf16, &badge_font, 2.0 * r, 2.0 * r)?;
                 let white = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
@@ -693,6 +749,21 @@ mod tests {
         assert_eq!(order.len(), GROUPS.len());
         assert_eq!(&order[..3], ["clock", "tray", "media"]);
         assert_eq!(order.last().map(String::as_str), Some("notifications"));
+    }
+
+    #[test]
+    fn places_the_desktops_after_the_media() {
+        let order = effective_order(&[]);
+        let media = order.iter().position(|k| k == "media").unwrap();
+        assert_eq!(order.get(media + 1).map(String::as_str), Some("desktops"));
+        assert_eq!(group(Item::Desktop(3)), Some("desktops"));
+    }
+
+    #[test]
+    fn hides_the_desktops() {
+        let mut status = Status { desktops: vec!["1".into(), "2".into()], desktop: Some(0), ..Default::default() };
+        status.hide(&["desktops".to_string()]);
+        assert!(status.desktops.is_empty());
     }
 
     #[test]

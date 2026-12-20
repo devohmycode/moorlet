@@ -14,7 +14,7 @@
 //! (and, while the wave is up, to the band above it where magnified icons rise).
 //!
 //! Keys (with a surface focused): 1 to 5 glass level, T dark or light tint,
-//! Up and Down frost transparency (quit from the logo's panel). Drag a surface by its edges to move it;
+//! Up and Down blur off or on (quit from the logo's panel). Drag a surface by its edges to move it;
 //! sweep the dock's icons for the wave and their names, click one to open the application.
 
 #![windows_subsystem = "windows"]
@@ -24,6 +24,9 @@ mod bar;
 mod http;
 mod hw;
 mod icons;
+mod dock_icons;
+mod vistalet;
+mod vistalet_window;
 mod running;
 mod settings;
 mod shadow;
@@ -63,6 +66,32 @@ mod fullscreen;
 mod profiles;
 mod drop;
 mod launcher;
+mod update;
+mod stack;
+mod calc;
+mod clipboard;
+mod desktops;
+mod activities;
+mod tools;
+mod shelf;
+mod archive;
+mod convert;
+mod share;
+mod search;
+mod notes;
+mod snippets;
+mod reminders;
+mod translate;
+mod breaks;
+mod oauth;
+mod mail;
+mod feeds;
+mod agenda;
+mod visualizer;
+mod theme;
+mod calculator;
+mod secure;
+mod dates;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -120,6 +149,12 @@ const CMD_PIN: usize = 4;
 const CMD_UNPIN: usize = 5;
 const CMD_REVEAL: usize = 6;
 const CMD_QUIT: usize = 7;
+/// Keep a folder of the user's choice in the dock.
+const CMD_ADD_FOLDER: usize = 8;
+/// The application's icon in the dock: a picture to choose, its own icon, or the series' again.
+const CMD_ICON: usize = 9;
+const CMD_ICON_OWN: usize = 10;
+const CMD_ICON_RESET: usize = 11;
 /// A file the application opened lately: this plus its index in the list shown.
 const CMD_RECENT: usize = 800;
 /// How many of those the menu shows at most.
@@ -135,6 +170,8 @@ const AUTOHIDE_TIMER: usize = 3;
 const HIDDEN_TIMER: usize = 4;
 /// The bar's timer that reads the clock and the status icons again.
 const BAR_TIMER: usize = 5;
+/// The audio visualizer's bars on the bar (see `visualizer`).
+const VISUALIZER_TIMER: usize = 31;
 /// The dock's timer that shows and hides the previews of an application's windows.
 const PREVIEW_TIMER: usize = 6;
 /// The bar's one-shot timer that picks a held item up, to move it.
@@ -148,7 +185,6 @@ const FOLDED_TIMER: usize = 9;
 /// slides down, how far around the dock still counts as on it, how long the slide takes, and how
 /// close to the screen's bottom edge the pointer must come to bring the dock back.
 const AUTOHIDE_POLL_MS: u32 = 60;
-const AUTOHIDE_DELAY_MS: u128 = 800;
 const AUTOHIDE_MARGIN: i32 = 12;
 const SLIDE_MS: u64 = 220;
 const REVEAL_EDGE: i32 = 2;
@@ -156,9 +192,9 @@ const REVEAL_EDGE: i32 = 2;
 /// Sent once after TrackMouseEvent(TME_LEAVE) when the pointer leaves the client area.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// The wave: the icon under the pointer grows to `WAVE_PEAK` times its size, and the growth
-/// fades out over `WAVE_REACH` icon cells on each side, along half a cosine.
-const WAVE_PEAK: f32 = 1.6;
+/// The wave: the icon under the pointer grows to `DockGeometry::peak` times its size (the user's
+/// `dock_magnify`), and the growth fades out over `WAVE_REACH` icon cells on each side, along
+/// half a cosine.
 const WAVE_REACH: f32 = 2.6;
 /// Animation times: the wave rising as the pointer enters, settling as it leaves. In between it
 /// follows the pointer at once (see `Wave`).
@@ -278,22 +314,29 @@ struct DockGeometry {
     /// The last pinned icon, when open applications that are not pinned follow it after a separator
     /// (which widens that one gap to two).
     separator_after: Option<usize>,
+    /// The room at the plate's right end for the bar that shows the desktop (0: none).
+    tail: f32,
+    /// How many times its size the icon under the pointer grows to (1: not at all).
+    peak: f32,
 }
 
 impl DockGeometry {
     /// For `n` icons of `size` pixels at 100 %: the gaps, padding and corners keep their
-    /// proportions to the icons (12, 14 and 22 pixels for 48-pixel icons).
-    fn new(scale: f32, size: u32, n: usize, separator_after: Option<usize>) -> Self {
+    /// proportions to the icons (12, 14 and 22 pixels for 48-pixel icons). The icon under the
+    /// pointer grows to `magnify` percent of its size.
+    fn new(scale: f32, size: u32, magnify: u32, n: usize, separator_after: Option<usize>, desktop: bool) -> Self {
         let px = |v: f32| (v * scale).round();
+        let peak = magnify.clamp(settings::DOCK_MAGNIFY_MIN, settings::DOCK_MAGNIFY_MAX) as f32 / 100.0;
         let k = size as f32 / 48.0;
         let (icon, gap, pad) = (px(size as f32), px(12.0 * k), px(14.0 * k));
         let count = n.max(1) as f32;
         let extra = if separator_after.is_some() { gap } else { 0.0 };
-        let rest_w = count * icon + (count - 1.0) * gap + 2.0 * pad + extra;
+        let tail = if desktop { px(10.0 * k) } else { 0.0 };
+        let rest_w = count * icon + (count - 1.0) * gap + 2.0 * pad + extra + tail;
         let plate_h = icon + 2.0 * pad;
         // The widest wave adds about (peak - 1) x reach icons in all; the highest icon rises (peak - 1) icons.
-        let win_w = (rest_w + icon * (WAVE_PEAK - 1.0) * WAVE_REACH + 2.0 * gap).ceil();
-        let win_h = (plate_h + icon * (WAVE_PEAK - 1.0) + px(4.0)).ceil();
+        let win_w = (rest_w + icon * (peak - 1.0) * WAVE_REACH + 2.0 * gap).ceil();
+        let win_h = (plate_h + icon * (peak - 1.0) + px(4.0)).ceil();
         let mut rest_centres = Vec::with_capacity(n);
         let mut x = (win_w - rest_w) / 2.0 + pad;
         for i in 0..n {
@@ -303,7 +346,7 @@ impl DockGeometry {
                 x += gap;
             }
         }
-        DockGeometry { icon, gap, pad, dot: px(5.0), radius: px(22.0 * k), rest_w, plate_h, win_w, win_h, rest_centres, separator_after }
+        DockGeometry { icon, gap, pad, dot: px(5.0), radius: px(22.0 * k), rest_w, plate_h, win_w, win_h, rest_centres, separator_after, tail, peak }
     }
     fn cell(&self) -> f32 {
         self.icon + self.gap
@@ -366,6 +409,8 @@ struct App {
     /// The thin line between pinned and other open applications.
     separator: SpriteVisual,
     separator_brush: CompositionColorBrush,
+    /// The bar at the dock's right end that shows the desktop (see `DockGeometry::tail`).
+    desktop_bar: SpriteVisual,
     /// Shared by every open-app dot, so the tint switch recolours them all at once.
     dot_brush: CompositionColorBrush,
     tip: Tooltip,
@@ -401,10 +446,8 @@ struct App {
     bar_ticks: u32,
     /// The colour of the maximized window in front, which the bar wears; `None` for its own tint.
     bar_match: Option<Color>,
-    level: usize,
+    /// The glass's tint is dark (see `Settings::tint`).
     dark: bool,
-    /// 0.0 keeps the full frost; 1.0 removes it (the backdrop sprite fades out).
-    frost_clear: f32,
     /// The dock slides away when the pointer leaves it, and comes back at the screen's bottom edge.
     autohide: bool,
     /// The dock was hidden because a window in front covers its screen; it comes back when that ends.
@@ -417,6 +460,8 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// A dock menu is open: the dock must not slide away under it.
     static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// The window in front at the last automatic-hiding check, to notice another one coming forward.
+    static LAST_FRONT: Cell<isize> = const { Cell::new(0) };
     /// The bar item whose panel was opened last.
     static LAST_PANEL_ITEM: Cell<Option<bar::Item>> = const { Cell::new(None) };
 }
@@ -477,7 +522,8 @@ fn main() -> Result<()> {
     bar_content.SetBrush(&compositor.CreateSurfaceBrushWithSurface(&bar_surface)?)?;
     bar.root.Children()?.InsertAtTop(&bar_content)?;
     let bar_hwnd = bar.hwnd;
-    let geometry = DockGeometry::new(scale, settings::load().dock_icon, 1, None);
+    let saved = settings::load();
+    let geometry = DockGeometry::new(scale, saved.dock_icon, saved.dock_magnify, 1, None, false);
     let dock_rect = (
         centre - geometry.win_w as i32 / 2,
         work.bottom - px(18.0) as i32 - geometry.win_h as i32,
@@ -492,6 +538,10 @@ fn main() -> Result<()> {
     separator.SetBrush(&separator_brush)?;
     separator.SetOpacity(0.0)?;
     dock.root.Children()?.InsertAtTop(&separator)?;
+    let desktop_bar = compositor.CreateSpriteVisual()?;
+    desktop_bar.SetBrush(&separator_brush)?;
+    desktop_bar.SetOpacity(0.0)?;
+    dock.root.Children()?.InsertAtTop(&desktop_bar)?;
 
     // The tooltip: hidden until an icon is hovered; its size follows the name it shows.
     let tip_surface = create_surface(&compositor, TIP_CLASS, w!("Moorlet tooltip"), (0, 0, 80, 30), (0.0, 0.0, 80.0, 30.0), px(9.0), scale, 0.45, false)?;
@@ -503,6 +553,8 @@ fn main() -> Result<()> {
     let dock_hwnd = dock.hwnd;
     // Files dropped on the dock arrive as WM_DROPFILES.
     unsafe { DragAcceptFiles(dock_hwnd, true) };
+    // Files dropped on the bar go to the file shelf (see `shelf`).
+    unsafe { DragAcceptFiles(bar.hwnd, true) };
     APP.with(|app| {
         *app.borrow_mut() = Some(App {
             compositor,
@@ -517,6 +569,7 @@ fn main() -> Result<()> {
             name_cache: HashMap::new(),
             separator,
             separator_brush,
+            desktop_bar,
             dot_brush,
             tip: Tooltip { surface: tip_surface, label, size: (0, 0) },
             preview,
@@ -539,9 +592,7 @@ fn main() -> Result<()> {
             extra_bars: Vec::new(),
             bar_ticks: 0,
             bar_match: None,
-            level: 1,
-            dark: true,
-            frost_clear: 0.0,
+            dark: tint_is_dark(&settings::load().tint),
             autohide: true,
             dock_fullscreen: false,
             work_bottom: work.bottom,
@@ -559,6 +610,8 @@ fn main() -> Result<()> {
     notifications::start();
     calendar::start();
     launcher::start();
+    let update_on = APP.with(|app| app.borrow().as_ref().map(|a| a.settings.update_check).unwrap_or(true));
+    update::start(update_on);
     notifications::unveil_centre();
     let (place, use_location) =
         APP.with(|app| app.borrow().as_ref().map(|a| (a.settings.weather_place.clone(), a.settings.weather_use_location)).unwrap_or((None, true)));
@@ -586,13 +639,21 @@ fn main() -> Result<()> {
     unsafe {
         SetTimer(Some(bar_hwnd), BAR_TIMER, 1000, None);
         SetTimer(Some(bar_hwnd), BAR_HIDE_TIMER, 100, None);
+        // The visualizer's bars move faster than the clock (see `on_visualizer_tick`).
+        SetTimer(Some(bar_hwnd), VISUALIZER_TIMER, 120, None);
     }
+    visualizer::init();
     sync_dock(true, false);
     running::watch_foreground();
     let _ = SHELL_HOOK.set(unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) });
     unsafe {
         let _ = RegisterShellHookWindow(dock_hwnd);
     }
+    clipboard::start(dock_hwnd);
+    // The tools' background watches: break reminders, reminders, online accounts.
+    breaks::start();
+    agenda::start();
+    theme::start();
     // Windows are opened and closed by other processes: look again every second.
     unsafe {
         SetTimer(Some(dock_hwnd), RUNNING_TIMER, 1000, None);
@@ -947,7 +1008,7 @@ fn apply_bar_tint(app: &App, animate: bool) -> Result<()> {
 fn tint_bar(app: &App, bar: &Surface, matched: Option<Color>, animate: bool) -> Result<()> {
     let (colour, opacity) = match matched {
         Some(colour) => (colour, MATCH_OPACITY),
-        None => (if app.dark { DARK_TINT } else { LIGHT_TINT }, LEVELS[app.level].1),
+        None => (if app.dark { DARK_TINT } else { LIGHT_TINT }, glass(app, false).0),
     };
     bar.tint_brush.SetColor(colour)?;
     if animate {
@@ -959,11 +1020,61 @@ fn tint_bar(app: &App, bar: &Surface, matched: Option<Color>, animate: bool) -> 
 
 /// Gives surface `s` the glass level, tint and frost in use (a bar added on another screen).
 fn dress(app: &App, s: &Surface) -> Result<()> {
-    let (_, tint_opacity) = LEVELS[app.level];
-    let solid = app.level == LEVELS.len() - 1;
+    let (tint_opacity, backdrop_opacity) = glass(app, false);
     s.tint_brush.SetColor(if app.dark { DARK_TINT } else { LIGHT_TINT })?;
     s.tint.SetOpacity(tint_opacity)?;
-    s.backdrop.SetOpacity(if solid { 0.0 } else { 1.0 - app.frost_clear })
+    s.backdrop.SetOpacity(backdrop_opacity)
+}
+
+/// The tint's opacity and the blurred backdrop's, for the dock (`dock`) or the bars, as the
+/// options set them: the backdrop goes when the glass is opaque or does not blur.
+pub(crate) fn glass(app: &App, dock: bool) -> (f32, f32) {
+    let s = &app.settings;
+    let (level, blur) = if dock { (s.dock_glass, s.dock_blur) } else { (s.bar_glass, s.bar_blur) };
+    let level = (level as usize).min(LEVELS.len() - 1);
+    let solid = level == LEVELS.len() - 1;
+    (LEVELS[level].1, if solid || !blur { 0.0 } else { 1.0 })
+}
+
+/// Whether the glass's tint is dark for `tint` ("dark", "light" or "auto": as Windows shows
+/// applications).
+fn tint_is_dark(tint: &str) -> bool {
+    match tint {
+        "light" => false,
+        "auto" => {
+            let mut value = 1u32;
+            let mut size = 4u32;
+            let read = unsafe {
+                windows::Win32::System::Registry::RegGetValueW(
+                    windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                    w!("AppsUseLightTheme"),
+                    windows::Win32::System::Registry::RRF_RT_REG_DWORD,
+                    None,
+                    Some(&mut value as *mut u32 as *mut _),
+                    Some(&mut size),
+                )
+            };
+            !(read == windows::Win32::Foundation::ERROR_SUCCESS && value == 1)
+        }
+        _ => true,
+    }
+}
+
+/// Changes the look's options, keeps them, and dresses every surface and the bar's text again.
+pub(crate) fn change_look(change: impl FnOnce(&mut settings::Settings)) {
+    APP.with(|app| {
+        if let Ok(mut app) = app.try_borrow_mut()
+            && let Some(app) = app.as_mut()
+        {
+            change(&mut app.settings);
+            settings::save(&app.settings);
+            app.dark = tint_is_dark(&app.settings.tint);
+        }
+    });
+    let _ = apply_look(true);
+    // The text and icons follow the tint.
+    refresh_bar(true);
 }
 
 /// Applies the glass level, tint and frost to every surface, and names them in the bar's title.
@@ -971,12 +1082,12 @@ fn apply_look(animate: bool) -> Result<()> {
     APP.with(|app| {
         let app = app.borrow();
         let Some(app) = app.as_ref() else { return Ok(()) };
-        let (name, tint_opacity) = LEVELS[app.level];
-        let solid = app.level == LEVELS.len() - 1;
-        let backdrop_opacity = if solid { 0.0 } else { 1.0 - app.frost_clear };
         app.dot_brush.SetColor(if app.dark { LIGHT_DOT } else { DARK_DOT })?;
         app.separator_brush.SetColor(if app.dark { LIGHT_SEPARATOR } else { DARK_SEPARATOR })?;
+        let dock_hwnd = app.surfaces[DOCK].hwnd;
         for s in app.surfaces.iter().chain(std::iter::once(&app.tip.surface)).chain(app.extra_bars.iter().map(|b| &b.surface)) {
+            // The dock's tooltip wears the dock's glass.
+            let (tint_opacity, backdrop_opacity) = glass(app, s.hwnd == dock_hwnd || s.hwnd == app.tip.surface.hwnd);
             s.tint_brush.SetColor(if app.dark { DARK_TINT } else { LIGHT_TINT })?;
             if animate {
                 animate_scalar(&app.compositor, &s.tint.cast()?, "Opacity", tint_opacity, 220)?;
@@ -990,40 +1101,31 @@ fn apply_look(animate: bool) -> Result<()> {
             apply_bar_tint(app, animate)?;
         }
         bars::retint(app, animate);
-        let title = format!(
-            "Glass: {name} | tint {} | frost transparency {:.0}%",
-            if app.dark { "dark" } else { "light" },
-            app.frost_clear * 100.0
-        );
-        unsafe { SetWindowTextW(app.surfaces[0].hwnd, &HSTRING::from(title)) }
+        Ok(())
     })
 }
 
+/// The keys of a focused surface: 1 to 5 the glass level, T a dark or light tint, Up and Down
+/// the blur off or on (the Appearance page's options), H the dock's automatic hiding.
 fn on_key(key: VIRTUAL_KEY) {
-    let changed = APP.with(|app| {
-        let mut app = app.borrow_mut();
-        let Some(app) = app.as_mut() else { return false };
-        match key {
-            VK_1 | VK_2 | VK_3 | VK_4 | VK_5 => app.level = (key.0 - VK_1.0) as usize,
-            VK_T => app.dark = !app.dark,
-            VK_UP => app.frost_clear = (app.frost_clear + 0.1).min(1.0),
-            VK_DOWN => app.frost_clear = (app.frost_clear - 0.1).max(0.0),
-            VK_H => {
-                app.autohide = !app.autohide;
-                app.pointer_seen = Instant::now();
-                if !app.autohide && app.surfaces[DOCK].hidden.get() {
-                    let _ = show_dock(app);
-                }
-                return false;
+    match key {
+        VK_1 | VK_2 | VK_3 | VK_4 | VK_5 => change_look(|s| {
+            s.dock_glass = (key.0 - VK_1.0) as u8;
+            s.bar_glass = s.dock_glass;
+        }),
+        VK_T => change_look(|s| s.tint = if s.tint == "light" { "dark".into() } else { "light".into() }),
+        VK_UP => change_look(|s| (s.dock_blur, s.bar_blur) = (false, false)),
+        VK_DOWN => change_look(|s| (s.dock_blur, s.bar_blur) = (true, true)),
+        VK_H => APP.with(|app| {
+            let mut app = app.borrow_mut();
+            let Some(app) = app.as_mut() else { return };
+            app.autohide = !app.autohide;
+            app.pointer_seen = Instant::now();
+            if !app.autohide && app.surfaces[DOCK].hidden.get() {
+                let _ = show_dock(app);
             }
-            _ => return false,
-        }
-        true
-    });
-    if changed {
-        let _ = apply_look(true);
-        // The text and icons follow the tint.
-        refresh_bar(true);
+        }),
+        _ => {}
     }
 }
 
@@ -1081,7 +1183,7 @@ impl Wave {
 /// `wave` up: along half a cosine, over `WAVE_REACH` cells. The same sum as the compositor's.
 fn growth(g: &DockGeometry, centre: f32, pointer: f32, wave: f32) -> f32 {
     let d = ((pointer - centre).abs() / (g.cell() * WAVE_REACH)).min(1.0);
-    wave * g.icon * (WAVE_PEAK - 1.0) * 0.5 * (1.0 + (PI * d).cos())
+    wave * g.icon * (g.peak - 1.0) * 0.5 * (1.0 + (PI * d).cos())
 }
 
 /// Binds the dock's icons, dots, separator, plate and shadow to the wave, for the icons now on it.
@@ -1092,7 +1194,7 @@ fn bind_wave(app: &App) -> Result<()> {
     let n = app.icons.len();
     let f = |v: f32| format!("{v:.3}");
     let name = |prefix: &str, i: usize| HSTRING::from(format!("{prefix}{i}"));
-    let (cell, reach, grow) = (g.cell(), g.cell() * WAVE_REACH, g.icon * (WAVE_PEAK - 1.0));
+    let (cell, reach, grow) = (g.cell(), g.cell() * WAVE_REACH, g.icon * (g.peak - 1.0));
     let rest_x = (g.win_w - g.rest_w) / 2.0;
     let plate_y = g.plate_y();
     let icon_bottom = plate_y + g.pad + g.icon;
@@ -1153,6 +1255,21 @@ fn bind_wave(app: &App) -> Result<()> {
         )?;
     } else {
         app.separator.SetOpacity(0.0)?;
+    }
+
+    // The desktop's bar: in the middle of the room after the last icon, following the plate's right end.
+    if g.tail > 0.0 {
+        let width = (2.0 * app.scale).round().max(2.0);
+        let height = (g.icon * 0.5).round();
+        app.desktop_bar.SetSize(Vector2 { X: width, Y: height })?;
+        app.desktop_bar.SetOpacity(DESKTOP_BAR_REST)?;
+        start(
+            &app.desktop_bar.cast()?,
+            "Offset",
+            format!("Vector3({} + row.S{n} - place.Shift, {}, 0)", f(rest_x + g.rest_w - (g.pad + g.tail) / 2.0 - width / 2.0), f(icon_bottom - g.icon / 2.0 - height / 2.0)),
+        )?;
+    } else {
+        app.desktop_bar.SetOpacity(0.0)?;
     }
 
     // The plate, its clip and edge, and its shadow.
@@ -1305,6 +1422,8 @@ fn sync_dock(mut force: bool, animate: bool) {
 /// around the same centre and bottom edge, and lays it out at rest.
 fn rebuild_dock(app: &mut App) -> Result<()> {
     hide_tooltip(app);
+    // The previews name their icon by its place, which the rebuild gives to another application.
+    preview::hide(app);
     app.hovered = None;
     let children = app.surfaces[DOCK].root.Children()?;
     for icon in app.icons.drain(..) {
@@ -1314,15 +1433,20 @@ fn rebuild_dock(app: &mut App) -> Result<()> {
     }
 
     // Every entry that has an icon; one without (a moved or deleted file) is left out. Drawn for
-    // the largest dock, so a change of size reuses them.
-    let size = (DockGeometry::new(app.scale, settings::DOCK_ICON_MAX, 1, None).icon * WAVE_PEAK).round() as i32;
+    // the largest dock and the largest growth, so a change of either reuses them.
+    let largest = DockGeometry::new(app.scale, settings::DOCK_ICON_MAX, settings::DOCK_MAGNIFY_MAX, 1, None, false);
+    let size = (largest.icon * largest.peak).round() as i32;
     let entries: Vec<(String, bool)> =
         app.pinned.iter().map(|p| (p.clone(), true)).chain(app.unpinned.iter().map(|p| (p.clone(), false))).collect();
     let mut shown = Vec::new();
     for (path, pinned) in entries {
         let key = path.to_lowercase();
         if !app.icon_cache.contains_key(&key) {
-            match app.painter.surface_for(&path, size) {
+            let shown = app.name_cache.entry(key.clone()).or_insert_with(|| apps::display_name(&path)).clone();
+            // The series' icon or the one chosen, else (none, or unreadable) the application's own.
+            let chosen = dock_icons::picture(&app.settings, &path, &shown)
+                .and_then(|file| dock_icons::pixels(&file, size).and_then(|p| app.painter.surface_with(p, size)).ok());
+            match chosen.map(Ok).unwrap_or_else(|| app.painter.surface_for(&path, size)) {
                 Ok(surface) => {
                     app.icon_cache.insert(key.clone(), surface);
                 }
@@ -1338,7 +1462,8 @@ fn rebuild_dock(app: &mut App) -> Result<()> {
 
     let pinned_count = shown.iter().filter(|s| s.1).count();
     let separator_after = (pinned_count > 0 && pinned_count < shown.len()).then(|| pinned_count - 1);
-    app.geometry = DockGeometry::new(app.scale, app.settings.dock_icon, shown.len(), separator_after);
+    let desktop = app.settings.hide_taskbar && app.settings.dock_desktop;
+    app.geometry = DockGeometry::new(app.scale, app.settings.dock_icon, app.settings.dock_magnify, shown.len(), separator_after, desktop);
     let g = &app.geometry;
 
     // The window keeps its centre and bottom edge, wherever the user dragged it, within the screen's
@@ -1505,6 +1630,12 @@ fn pick_window(key: &str, command: usize) {
 
 /// The right-click panel of a dock icon: its windows, open or show the application, a new window,
 /// keep it in or remove it from the dock, show its file in File Explorer, quit it.
+/// The tooltip names the desktop's bar rather than an icon.
+static DESKTOP_TIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An icon's menu is open over the dock: the tooltip stays hidden meanwhile.
+static DOCK_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn on_context_menu(hwnd: HWND, lparam: LPARAM) {
     let x = (lparam.0 & 0xFFFF) as i16 as f32;
     let picked = APP.with(|app| {
@@ -1518,8 +1649,17 @@ fn on_context_menu(hwnd: HWND, lparam: LPARAM) {
     });
     let Some((path, key, name, pinned, at)) = picked else { return };
     let packaged = running::aumid_of(&path).is_some();
+    // File Explorer's icon and a pinned folder's offer to keep another folder.
+    let offers_folder = running::exe_name(&path) == "explorer.exe" || stack::is_folder(&path);
     // Read once: the menu is built again every second.
     let recent_files = recent::files_for(&key, RECENT_SHOWN);
+    // Whether the user chose this icon, and whether the series gives it one of its own.
+    let (icon_chosen, series_icon, series) = APP.with(|app| {
+        let app = app.try_borrow().ok();
+        let Some(app) = app.as_ref().and_then(|a| a.as_ref()) else { return (false, false, None) };
+        let chosen = app.settings.dock_icon_choices.contains_key(&path.to_lowercase());
+        (chosen, dock_icons::picture(&app.settings, &path, &name).is_some(), app.settings.dock_series.clone())
+    });
     APP.with(|app| {
         if let Ok(app) = app.try_borrow()
             && let Some(app) = app.as_ref()
@@ -1540,9 +1680,18 @@ fn on_context_menu(hwnd: HWND, lparam: LPARAM) {
             rows.push(command(CMD_OPEN, '\u{E8A7}', "Ouvrir"));
         }
         rows.push(if pinned { command(CMD_UNPIN, '\u{E77A}', "Retirer du dock") } else { command(CMD_PIN, '\u{E718}', "Garder dans le dock") });
+        if offers_folder {
+            rows.push(command(CMD_ADD_FOLDER, '\u{E8F4}', "Garder un dossier dans le dock…"));
+        }
         // A packaged application's files are in a protected folder File Explorer does not open.
         if !packaged {
             rows.push(command(CMD_REVEAL, '\u{E838}', "Afficher dans l’Explorateur"));
+        }
+        rows.push(command(CMD_ICON, '\u{E790}', "Changer l’icône…"));
+        if icon_chosen {
+            rows.push(command(CMD_ICON_RESET, '\u{E72C}', if series.is_some() { "Icône de la série" } else { "Icône d’origine" }));
+        } else if series_icon {
+            rows.push(command(CMD_ICON_OWN, '\u{E8B9}', "Garder l’icône de l’application"));
         }
         if !recent_files.is_empty() {
             rows.push(panel::Row::Separator);
@@ -1559,7 +1708,9 @@ fn on_context_menu(hwnd: HWND, lparam: LPARAM) {
         }
         panel::Page { title: None, rows }
     };
+    DOCK_MENU_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
     let command = panel::show(hwnd, panel::Anchor::Above(at), &mut build, &mut |_| {});
+    DOCK_MENU_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
 
     match command {
         CMD_OPEN | CMD_NEW_WINDOW => launch(&path),
@@ -1584,10 +1735,35 @@ fn on_context_menu(hwnd: HWND, lparam: LPARAM) {
             });
             sync_dock(true, false);
         }
+        CMD_ADD_FOLDER => {
+            if let Some(folder) = ai_settings::pick_folder(hwnd, None, "Dossier à garder dans le dock") {
+                pin(vec![folder.to_string_lossy().into_owned()]);
+            }
+        }
         CMD_REVEAL => unsafe {
             let args = HSTRING::from(format!("/select,\"{path}\""));
             ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, PCWSTR::null(), SW_SHOWNORMAL);
         },
+        CMD_ICON => {
+            let start = series.as_deref().map(std::path::PathBuf::from).unwrap_or_else(dock_icons::root);
+            if let Some(file) = dock_icons::pick_picture(hwnd, Some(&start)) {
+                change_settings(|s| {
+                    let choice = dock_icons::choice_for(s, &file);
+                    s.dock_icon_choices.insert(path.to_lowercase(), choice);
+                });
+                refresh_dock_icons();
+            }
+        }
+        CMD_ICON_OWN | CMD_ICON_RESET => {
+            change_settings(|s| {
+                if command == CMD_ICON_OWN {
+                    s.dock_icon_choices.insert(path.to_lowercase(), String::new());
+                } else {
+                    s.dock_icon_choices.remove(&path.to_lowercase());
+                }
+            });
+            refresh_dock_icons();
+        }
         CMD_QUIT => {
             for window in running::windows_of(&key) {
                 unsafe {
@@ -1632,26 +1808,40 @@ fn on_drop(handle: HDROP) {
             let parameters = HSTRING::from(drop::quoted(&files));
             ShellExecuteW(None, w!("open"), &HSTRING::from(app), &parameters, PCWSTR::null(), SW_SHOWNORMAL);
         },
-        drop::Drop::Pin(programs) => {
-            APP.with(|app| {
-                let Ok(mut app) = app.try_borrow_mut() else { return };
-                let Some(app) = app.as_mut() else { return };
-                for program in programs {
-                    if !app.pinned.iter().any(|p| p.eq_ignore_ascii_case(&program)) {
-                        app.pinned.push(program);
-                    }
-                }
-                // A failure only means the change is not kept for the next run.
-                let _ = apps::save_pinned(&app.pinned);
-            });
-            sync_dock(true, false);
-        }
+        drop::Drop::Pin(items) => pin(items),
         drop::Drop::Nothing => {}
     }
 }
 
+/// Adds these programs or folders to the dock, those not pinned yet, and keeps the list.
+fn pin(items: Vec<String>) {
+    APP.with(|app| {
+        let Ok(mut app) = app.try_borrow_mut() else { return };
+        let Some(app) = app.as_mut() else { return };
+        for item in items {
+            if !app.pinned.iter().any(|p| p.eq_ignore_ascii_case(&item)) {
+                app.pinned.push(item);
+            }
+        }
+        // A failure only means the change is not kept for the next run.
+        let _ = apps::save_pinned(&app.pinned);
+    });
+    sync_dock(true, false);
+}
+
 /// The dock icon whose cell at rest holds window x-coordinate `x`. While the wave is up the row is
 /// anchored at the pointer, so this is also the icon under the pointer.
+/// The desktop's bar's opacity at rest and under the pointer.
+const DESKTOP_BAR_REST: f32 = 0.55;
+const DESKTOP_BAR_HOVER: f32 = 1.0;
+
+/// Whether window x-coordinate `x` is on the room at the plate's right end that shows the desktop.
+fn on_desktop_bar(app: &App, x: f32) -> bool {
+    let g = &app.geometry;
+    let (left, _, width, _) = app.surfaces[DOCK].plate.get();
+    g.tail > 0.0 && x >= left + width - g.tail - g.pad / 2.0 && x <= left + width
+}
+
 fn icon_at(app: &App, x: f32) -> Option<usize> {
     let g = &app.geometry;
     (0..app.icons.len()).find(|&i| (x - g.rest_centre(i)).abs() < g.cell() / 2.0)
@@ -1659,9 +1849,15 @@ fn icon_at(app: &App, x: f32) -> Option<usize> {
 
 /// Draws the tooltip's label for dock icon `i` and sizes the tooltip to it.
 fn render_tooltip(app: &mut App, i: usize) -> Result<()> {
+    let name = app.icons[i].name.clone();
+    render_tooltip_text(app, &name)
+}
+
+/// Draws `text` as the tooltip's label and sizes the tooltip to it.
+fn render_tooltip_text(app: &mut App, text: &str) -> Result<()> {
     let px = |v: f32| (v * app.scale).round();
     let ink = if app.dark { LIGHT_INK } else { DARK_INK };
-    let label = app.painter.label(&app.icons[i].name, px(13.0), ink)?;
+    let label = app.painter.label(text, px(13.0), ink)?;
     let (pad_x, pad_y) = (px(12.0), px(6.0));
     app.tip.size = ((label.width + 2.0 * pad_x) as i32, (label.height + 2.0 * pad_y) as i32);
     app.tip.label.SetBrush(&app.compositor.CreateSurfaceBrushWithSurface(&label.surface)?)?;
@@ -1672,12 +1868,17 @@ fn render_tooltip(app: &mut App, i: usize) -> Result<()> {
 
 /// Puts the tooltip above dock icon `i` where it now is; `fade` plays its entrance.
 fn place_tooltip(app: &App, i: usize, fade: bool) -> Result<()> {
+    let icon = &app.icons[i];
+    place_tooltip_at(app, icon.centre, icon.top, fade)
+}
+
+/// Puts the tooltip above what is centred on window x-coordinate `centre` with its top at `top`.
+fn place_tooltip_at(app: &App, centre: f32, top: f32, fade: bool) -> Result<()> {
     let mut dock = RECT::default();
     unsafe { GetWindowRect(app.surfaces[DOCK].hwnd, &mut dock)? };
     let (w, h) = app.tip.size;
-    let icon = &app.icons[i];
-    let x = dock.left + icon.centre.round() as i32 - w / 2;
-    let y = dock.top + icon.top.round() as i32 - h - (8.0 * app.scale).round() as i32;
+    let x = dock.left + centre.round() as i32 - w / 2;
+    let y = dock.top + top.round() as i32 - h - (8.0 * app.scale).round() as i32;
     app.tip.surface.place_window(x, y, w, h, h as f32 / 2.0, true)?;
     if fade {
         let root: CompositionObject = app.tip.surface.root.cast()?;
@@ -1749,6 +1950,28 @@ fn refresh_bar(force: bool) {
     });
 }
 
+/// The visualizer's beat: starts reading the sound when music plays, and redraws the main bar
+/// with the new bars while it reads (only its music item changes).
+fn on_visualizer_tick() {
+    if !visualizer::enabled() {
+        return;
+    }
+    if !visualizer::running() {
+        if media::current().is_some_and(|m| m.playing) {
+            visualizer::start();
+        }
+        return;
+    }
+    let bars = visualizer::spectrum();
+    APP.with(|app| {
+        let Ok(mut app) = app.try_borrow_mut() else { return };
+        let Some(app) = app.as_mut() else { return };
+        if app.bar_status.set_spectrum(bars.clone()) {
+            repaint_bar(app);
+        }
+    });
+}
+
 fn repaint_bar(app: &mut App) {
     // The window's size: the plate is narrower while the bar is folded to its logo.
     let (w, h) = bars::window_size(&app.surfaces[BAR]);
@@ -1784,7 +2007,8 @@ fn set_tray_apps(app: &mut App, list: Vec<tray::TrayApp>) -> Result<()> {
     for visual in app.tray_visuals.drain(..) {
         children.Remove(&visual)?;
     }
-    let size = (DockGeometry::new(app.scale, 48, 1, None).icon * WAVE_PEAK).round() as i32;
+    let tray = DockGeometry::new(app.scale, 48, settings::DOCK_MAGNIFY_DEFAULT, 1, None, false);
+    let size = (tray.icon * tray.peak).round() as i32;
     for entry in &list {
         // The icon as the notification area shows it when Windows kept its picture, else the
         // executable's own.
@@ -2164,6 +2388,7 @@ fn on_bar_click(hwnd: HWND, lparam: LPARAM) {
         Some(bar::Item::Network) => network_menu(hwnd),
         Some(bar::Item::Media) => media_menu(hwnd),
         Some(bar::Item::Ai) => ai_menu(hwnd),
+        Some(bar::Item::Desktop(i)) => desktops::go_to(i),
         Some(bar::Item::Tray(i)) => open_tray_app(i),
         Some(bar::Item::TrayMore) => tray_menu(hwnd),
         Some(bar::Item::Hardware) => hardware_menu(hwnd),
@@ -2171,6 +2396,7 @@ fn on_bar_click(hwnd: HWND, lparam: LPARAM) {
         Some(bar::Item::Battery) => battery_menu(hwnd),
         Some(bar::Item::Display) => display_menu(hwnd),
         Some(bar::Item::Clock) => clock_menu(hwnd),
+        Some(bar::Item::Tools) => tools::menu(hwnd),
         Some(item) => {
             if let Some(target) = bar::action(item) {
                 launch(target);
@@ -2710,6 +2936,26 @@ const LOGO_DOCK_SCREEN: usize = 140;
 const LOGO_BAR_AUTOHIDE: usize = 141;
 const LOGO_BAR_AUTOFOLD: usize = 142;
 const LOGO_LAUNCHER: usize = 143;
+/// How large the dock's icon under the pointer grows.
+const LOGO_DOCK_MAGNIFY: usize = 144;
+/// The Vistalet themes' window, where the dock's icons, the wallpaper and the look are chosen.
+const LOGO_THEMES: usize = 146;
+/// The Appearance page: the glass level and the blur of the bar and of the dock, and the tint.
+const PAGE_LOOK: usize = 16;
+const LOOK_BAR_GLASS: usize = 700;
+const LOOK_BAR_BLUR: usize = 701;
+const LOOK_DOCK_GLASS: usize = 702;
+const LOOK_DOCK_BLUR: usize = 703;
+const LOOK_TINT: usize = 704;
+/// The glass levels' names, from the most transparent (see `LEVELS`).
+const GLASS_NAMES: [&str; 5] = ["Très transparent", "Transparent", "Équilibré", "Presque opaque", "Opaque"];
+/// The bar at the dock's end that shows the desktop.
+const LOGO_DOCK_DESKTOP: usize = 147;
+/// The delays before the dock and the floating bar hide.
+const LOGO_DOCK_DELAY: usize = 148;
+const LOGO_BAR_DELAY: usize = 149;
+const LOGO_UPDATE: usize = 198;
+const LOGO_UPDATE_CHECK: usize = 199;
 /// The bar's screens: the main one, a copy or a bar of its own on each (this plus 0, 1, 2), or
 /// a screen chosen (`LOGO_SCREEN_PICK` plus its index in `bars::screens`).
 const LOGO_SCREEN_MODE: usize = 150;
@@ -2790,6 +3036,8 @@ fn run_shortcut(action: &str) {
         // A panel over another one would open inside its loop: the open one stays alone.
         "launcher.show" if panel::is_open() => {}
         "launcher.show" => launcher::show(bar),
+        "clipboard.show" if panel::is_open() => {}
+        "clipboard.show" => clipboard::show(bar),
         panel if panel.starts_with("panel.") && panel::is_open() => {}
         "panel.logo" => logo_menu(bar),
         "panel.app" => app_menu(bar),
@@ -2868,12 +3116,14 @@ fn register_shortcuts() {
 }
 /// What the bar can leave out: its key in the options, its icon and its name. The AI tools'
 /// usage is its own option, which also stops asking for it.
-const BAR_PARTS: [(&str, char, &str); 13] = [
+const BAR_PARTS: [(&str, char, &str); 15] = [
     ("tray", '\u{E8A9}', "Applications de la zone de notification"),
     ("hardware", '\u{E9D9}', "Processeur, mémoire et carte graphique"),
     ("devices", '\u{E772}', "Batterie des appareils"),
     ("weather", '\u{E753}', "Météo"),
+    ("tools", tools::GLYPH, "Outils"),
     ("media", '\u{EC4F}', "Lecture en cours"),
+    ("desktops", '\u{E7C4}', "Bureaux virtuels"),
     ("ai", '\u{E99A}', "Usage des IA"),
     ("display", '\u{E7F4}', "Écran"),
     ("keyboard", '\u{E765}', "Langue du clavier"),
@@ -3071,6 +3321,7 @@ fn logo_menu(hwnd: HWND) {
             ai_settings::PAGE_LIST => ai_settings::list_page(&options),
             PAGE_SCREENS => screens_page(&options),
             PAGE_PROFILES => profiles_page(),
+            PAGE_LOOK => look_page(&options),
             PAGE_KEYS => panel::Page {
                 title: Some("Raccourcis clavier".to_string()),
                 rows: shortcuts::groups()
@@ -3083,10 +3334,13 @@ fn logo_menu(hwnd: HWND) {
             page if page >= ai_settings::PAGE_ENTRY => ai_settings::entry_page(&options, page - ai_settings::PAGE_ENTRY),
             PAGE_OPTIONS => {
                 let mut rows = vec![
+                    panel::Row::Page { page: PAGE_LOOK, glyph: Some('\u{E790}'), text: "Apparence : verre, flou, teinte".to_string() },
+                    panel::Row::Separator,
                     panel::Row::Section("Barre".to_string()),
                     panel::Row::Toggle { id: LOGO_FULL_WIDTH, glyph: Some('\u{E740}'), text: "Sur toute la largeur de l'écran".to_string(), on: logo_full },
                     panel::Row::Toggle { id: LOGO_BAR_AUTOHIDE, glyph: Some('\u{E8A0}'), text: "Masquer automatiquement la barre".to_string(), on: options.bar_autohide },
                     panel::Row::Toggle { id: LOGO_BAR_AUTOFOLD, glyph: Some('\u{E73F}'), text: "Réduire automatiquement la barre".to_string(), on: options.bar_autofold },
+                    delay_slider(LOGO_BAR_DELAY, options.bar_hide_delay),
                     panel::Row::Action { id: LOGO_RESET_ORDER, glyph: Some('\u{E72C}'), text: "Réinitialiser l'ordre de la barre".to_string() },
                     panel::Row::Page { page: PAGE_SCREENS, glyph: Some('\u{E7F4}'), text: "Écrans de la barre".to_string() },
                     panel::Row::Separator,
@@ -3106,15 +3360,51 @@ fn logo_menu(hwnd: HWND) {
                         range: Some((settings::DOCK_ICON_MIN as f32, settings::DOCK_ICON_MAX as f32, " px")),
                         label: None,
                     },
+                    panel::Row::Section("Grossissement au survol".to_string()),
+                    panel::Row::Slider {
+                        id: LOGO_DOCK_MAGNIFY,
+                        glyph: Some('\u{E8A3}'),
+                        value: (options.dock_magnify.clamp(settings::DOCK_MAGNIFY_MIN, settings::DOCK_MAGNIFY_MAX) - settings::DOCK_MAGNIFY_MIN) as f32
+                            / (settings::DOCK_MAGNIFY_MAX - settings::DOCK_MAGNIFY_MIN) as f32,
+                        range: Some((settings::DOCK_MAGNIFY_MIN as f32, settings::DOCK_MAGNIFY_MAX as f32, " %")),
+                        label: None,
+                    },
+                    panel::Row::Command {
+                        id: LOGO_THEMES,
+                        glyph: Some('\u{E790}'),
+                        text: "Thèmes…".to_string(),
+                        detail: Some(
+                            options
+                                .theme
+                                .clone()
+                                .or_else(|| options.dock_series.as_deref().map(dock_icons::series_name))
+                                .unwrap_or_else(|| "aucun".to_string()),
+                        ),
+                    },
+                ];
+                rows.extend(vec![
+                    delay_slider(LOGO_DOCK_DELAY, options.dock_hide_delay),
                     panel::Row::Toggle { id: LOGO_DOCK_SCREEN, glyph: Some('\u{E7F4}'), text: "Seulement les fenêtres de son écran".to_string(), on: options.dock_this_screen },
                     panel::Row::Toggle { id: LOGO_DOCK_BADGES, glyph: Some('\u{EA8F}'), text: "Nombre de notifications sur les icônes".to_string(), on: options.dock_badges },
                     panel::Row::Toggle { id: LOGO_HIDE_TASKBAR, glyph: Some('\u{E75B}'), text: "Remplacer la barre des tâches de Windows".to_string(), on: options.hide_taskbar },
+                ]);
+                // Only while the dock stands in for the taskbar.
+                if options.hide_taskbar {
+                    rows.push(panel::Row::Toggle {
+                        id: LOGO_DOCK_DESKTOP,
+                        glyph: Some('\u{E7F4}'),
+                        text: "Bouton « Afficher le bureau » au bout du dock".to_string(),
+                        on: options.dock_desktop,
+                    });
+                }
+                rows.extend(vec![
                     panel::Row::Toggle { id: LOGO_AUTOSTART, glyph: Some('\u{E7E8}'), text: "Ouvrir à l'ouverture de session".to_string(), on: autostart::enabled() },
+                    panel::Row::Toggle { id: LOGO_UPDATE_CHECK, glyph: Some('\u{E895}'), text: "Rechercher les mises à jour".to_string(), on: options.update_check },
                     panel::Row::Page { page: PAGE_PROFILES, glyph: Some('\u{E8F1}'), text: "Profils et sauvegarde".to_string() },
                     panel::Row::Separator,
                     panel::Row::Section("Météo".to_string()),
                     panel::Row::Toggle { id: LOCATION_TOGGLE, glyph: Some('\u{E81D}'), text: "Utiliser ma position".to_string(), on: options.weather_use_location },
-                ];
+                ]);
                 if options.weather_use_location && weather::location_access() == weather::LocationAccess::Denied {
                     rows.push(panel::Row::Note("Localisation désactivée dans Windows : ville choisie".to_string()));
                     rows.push(command(LOCATION_SETTINGS, '\u{E713}', "Paramètres de localisation…"));
@@ -3131,9 +3421,16 @@ fn logo_menu(hwnd: HWND) {
             _ => {
                 let user = std::env::var("USERNAME").unwrap_or_default();
                 let sign_out = if user.is_empty() { "Se déconnecter…".to_string() } else { format!("Se déconnecter ({user})…") };
-                panel::Page {
-                    title: None,
-                    rows: vec![
+                let mut rows = match update::state() {
+                    update::State::Available(r) => vec![
+                        panel::Row::Command { id: LOGO_UPDATE, glyph: Some('\u{E896}'), text: format!("Mise à jour {} disponible", r.version), detail: None },
+                        panel::Row::Separator,
+                    ],
+                    update::State::Downloading(v) => vec![panel::Row::Note(format!("Téléchargement de Moorlet {v}…")), panel::Row::Separator],
+                    update::State::Failed(e) => vec![panel::Row::Note(format!("Mise à jour impossible : {e}")), panel::Row::Separator],
+                    update::State::Idle => Vec::new(),
+                };
+                rows.extend(vec![
                         command(LOGO_ABOUT, '\u{E946}', "À propos de ce PC"),
                         panel::Row::Separator,
                         panel::Row::Page { page: PAGE_OPTIONS, glyph: Some('\u{E771}'), text: "Réglages de Moorlet".to_string() },
@@ -3154,8 +3451,8 @@ fn logo_menu(hwnd: HWND) {
                         panel::Row::Command { id: LOGO_SIGN_OUT, glyph: Some('\u{E748}'), text: sign_out, detail: None },
                         panel::Row::Separator,
                         command(LOGO_QUIT, '\u{E711}', "Quitter Moorlet"),
-                    ],
-                }
+                ]);
+                panel::Page { title: None, rows }
             }
         }
     };
@@ -3185,6 +3482,10 @@ fn logo_toggle(logo_screen: Option<&str>, id: usize) {
         LOGO_DOCK_SIZE => {
             let (low, high) = (settings::DOCK_ICON_MIN as f32, settings::DOCK_ICON_MAX as f32);
             set_dock_icon((low + panel::slid() * (high - low)).round() as u32);
+        }
+        LOGO_DOCK_MAGNIFY => {
+            let (low, high) = (settings::DOCK_MAGNIFY_MIN as f32, settings::DOCK_MAGNIFY_MAX as f32);
+            set_dock_magnify((low + panel::slid() * (high - low)).round() as u32);
         }
         LOGO_FULL_WIDTH => APP.with(|app| {
             if let Ok(mut app) = app.try_borrow_mut()
@@ -3252,6 +3553,11 @@ fn logo_toggle(logo_screen: Option<&str>, id: usize) {
             sync_dock(true, true);
         }
         LOGO_AUTOSTART => autostart::set(!autostart::enabled()),
+        LOGO_UPDATE_CHECK => {
+            change_settings(|s| s.update_check = !s.update_check);
+            let on = APP.with(|app| app.borrow().as_ref().map(|a| a.settings.update_check).unwrap_or(true));
+            update::set_enabled(on);
+        }
         LOGO_HIDE_TASKBAR => APP.with(|app| {
             if let Ok(mut app) = app.try_borrow_mut()
                 && let Some(app) = app.as_mut()
@@ -3264,8 +3570,37 @@ fn logo_toggle(logo_screen: Option<&str>, id: usize) {
                 } else {
                     give_taskbar_back(options);
                 }
+                // The desktop's bar comes and goes with the taskbar.
+                relay_dock(app);
             }
         }),
+        LOOK_BAR_GLASS => change_look(|s| s.bar_glass = (s.bar_glass + 1) % LEVELS.len() as u8),
+        LOOK_DOCK_GLASS => change_look(|s| s.dock_glass = (s.dock_glass + 1) % LEVELS.len() as u8),
+        LOOK_BAR_BLUR => change_look(|s| s.bar_blur = !s.bar_blur),
+        LOOK_DOCK_BLUR => change_look(|s| s.dock_blur = !s.dock_blur),
+        LOOK_TINT => change_look(|s| {
+            s.tint = match s.tint.as_str() {
+                "dark" => "light",
+                "light" => "auto",
+                _ => "dark",
+            }
+            .to_string()
+        }),
+        LOGO_DOCK_DELAY | LOGO_BAR_DELAY => {
+            // By tenths of a second.
+            let delay = ((panel::slid() * settings::HIDE_DELAY_MAX as f32 / 100.0).round() * 100.0) as u32;
+            change_settings(|s| if id == LOGO_DOCK_DELAY { s.dock_hide_delay = delay } else { s.bar_hide_delay = delay });
+        }
+        LOGO_DOCK_DESKTOP => {
+            change_settings(|s| s.dock_desktop = !s.dock_desktop);
+            APP.with(|app| {
+                if let Ok(mut app) = app.try_borrow_mut()
+                    && let Some(app) = app.as_mut()
+                {
+                    relay_dock(app);
+                }
+            });
+        }
         _ => {}
     }
 }
@@ -3281,6 +3616,16 @@ fn logo_command(hwnd: HWND, id: usize) {
         LOGO_TASKS => launch("taskmgr.exe"),
         LOGO_ALL_APPS => launch("shell:AppsFolder"),
         LOGO_LAUNCHER => launcher::show(hwnd),
+        LOGO_UPDATE => {
+            if let Some(r) = update::pending() {
+                if !update::installed_here() {
+                    // A copy not installed by the installer (a build) opens the release page instead.
+                    launch(&r.page);
+                } else if confirm(&format!("Installer Moorlet {} ? Moorlet va se fermer quelques secondes, puis se rouvrir.", r.version)) {
+                    update::install();
+                }
+            }
+        }
         LOGO_DESKTOP => press_with_windows_key(VK_D),
         LOGO_SLEEP => unsafe {
             let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
@@ -3290,6 +3635,7 @@ fn logo_command(hwnd: HWND, id: usize) {
         LOGO_RESTART if confirm("Redémarrer l'ordinateur maintenant ?") => run("shutdown.exe", "/r /t 0"),
         LOGO_SHUT_DOWN if confirm("Arrêter l'ordinateur maintenant ?") => run("shutdown.exe", "/s /t 0"),
         LOGO_WEATHER_PLACE => choose_weather_place(hwnd),
+        LOGO_THEMES => vistalet_window::open(),
         LOCATION_SETTINGS => on_location_command(LOCATION_SETTINGS),
         LOGO_QUIT => unsafe { PostQuitMessage(0) },
         LOGO_PROFILE_NAME | LOGO_EXPORT => profile_command(hwnd, id),
@@ -3403,14 +3749,164 @@ fn restart() {
 
 /// Sets the dock's icon size, in pixels at 100 %, keeps it, and lays the dock out again.
 fn set_dock_icon(size: u32) {
+    change_dock(|s| std::mem::replace(&mut s.dock_icon, size) != size);
+}
+
+/// Sets how large the dock's icon under the pointer grows, in percent, keeps it, and lays the
+/// dock out again.
+fn set_dock_magnify(percent: u32) {
+    change_dock(|s| std::mem::replace(&mut s.dock_magnify, percent) != percent);
+}
+
+/// Applies `change` to the settings; when it reports a change, keeps them and lays the dock out again.
+fn change_dock(change: impl FnOnce(&mut settings::Settings) -> bool) {
     APP.with(|app| {
         let Ok(mut app) = app.try_borrow_mut() else { return };
         let Some(app) = app.as_mut() else { return };
-        if app.settings.dock_icon == size {
+        if !change(&mut app.settings) {
             return;
         }
-        app.settings.dock_icon = size;
         settings::save(&app.settings);
+        if let Err(e) = rebuild_dock(app) {
+            eprintln!("dock: {e}");
+        }
+        let open = running::open_apps();
+        update_dots(app, &open, false);
+    });
+}
+
+/// The Appearance page: for the bar and the dock, how solid the glass is and whether it blurs
+/// what lies behind; then the tint of both.
+fn look_page(options: &settings::Settings) -> panel::Page {
+    let glass = |level: u8| GLASS_NAMES[(level as usize).min(GLASS_NAMES.len() - 1)];
+    let tint = match options.tint.as_str() {
+        "light" => "claire",
+        "auto" => "comme Windows",
+        _ => "sombre",
+    };
+    let rows = vec![
+        panel::Row::Section("Barre".to_string()),
+        panel::Row::Action { id: LOOK_BAR_GLASS, glyph: Some('\u{E790}'), text: format!("Verre : {}", glass(options.bar_glass)) },
+        panel::Row::Toggle { id: LOOK_BAR_BLUR, glyph: Some('\u{E727}'), text: "Flou derrière la barre".to_string(), on: options.bar_blur },
+        panel::Row::Separator,
+        panel::Row::Section("Dock".to_string()),
+        panel::Row::Action { id: LOOK_DOCK_GLASS, glyph: Some('\u{E790}'), text: format!("Verre : {}", glass(options.dock_glass)) },
+        panel::Row::Toggle { id: LOOK_DOCK_BLUR, glyph: Some('\u{E727}'), text: "Flou derrière le dock".to_string(), on: options.dock_blur },
+        panel::Row::Separator,
+        panel::Row::Action { id: LOOK_TINT, glyph: Some('\u{E793}'), text: format!("Teinte : {tint}") },
+        panel::Row::Note("Un thème du catalogue règle aussi ces options".to_string()),
+    ];
+    panel::Page { title: Some("Apparence".to_string()), rows }
+}
+
+/// A slider for the delay before the dock or the bar hides, from 0 to `HIDE_DELAY_MAX`.
+fn delay_slider(id: usize, delay: u32) -> panel::Row {
+    panel::Row::Slider {
+        id,
+        glyph: None,
+        value: delay.min(settings::HIDE_DELAY_MAX) as f32 / settings::HIDE_DELAY_MAX as f32,
+        range: Some((0.0, settings::HIDE_DELAY_MAX as f32, " ms")),
+        label: Some(if id == LOGO_DOCK_DELAY { "Masquer le dock après" } else { "Masquer la barre après" }.to_string()),
+    }
+}
+
+/// Lays the dock out again for its present options, its icons kept.
+fn relay_dock(app: &mut App) {
+    if let Err(e) = rebuild_dock(app) {
+        eprintln!("dock: {e}");
+    }
+    let open = running::open_apps();
+    update_dots(app, &open, false);
+}
+
+/// The folder of the icon series the dock draws with, if any.
+pub(crate) fn dock_series() -> Option<String> {
+    APP.with(|app| app.try_borrow().ok().and_then(|a| a.as_ref().and_then(|a| a.settings.dock_series.clone())))
+}
+
+/// Lets the user pick a folder of icons (`.ico` or `.png`) as the dock's series; a folder without
+/// any is refused with a message.
+pub(crate) fn choose_dock_series(hwnd: HWND) {
+    let start = dock_series().map(std::path::PathBuf::from).unwrap_or_else(dock_icons::root);
+    let Some(folder) = ai_settings::pick_folder(hwnd, Some(&start), "Série d'icônes du dock") else { return };
+    if dock_icons::names(&folder).is_empty() {
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                &HSTRING::from(format!("« {} » ne contient aucune icône (.ico ou .png).", folder.display())),
+                w!("Moorlet"),
+                MB_OK | MB_ICONWARNING | MB_TOPMOST,
+            );
+        }
+        return;
+    }
+    set_dock_icons_only(Some(folder.to_string_lossy().into_owned()));
+}
+
+/// Makes `folder` the dock's icon series (none: the applications' own icons) apart from any
+/// theme: the theme in use is then no longer whole.
+pub(crate) fn set_dock_icons_only(folder: Option<String>) {
+    change_settings(|s| {
+        s.theme = None;
+        s.theme_wallpaper = None;
+    });
+    set_dock_series(folder);
+}
+
+/// The Vistalet theme in use and the name of its wallpaper applied, if any.
+pub(crate) fn theme_in_use() -> (Option<String>, Option<String>) {
+    APP.with(|app| app.try_borrow().ok().and_then(|a| a.as_ref().map(|a| (a.settings.theme.clone(), a.settings.theme_wallpaper.clone()))))
+        .unwrap_or((None, None))
+}
+
+/// Applies downloaded theme `theme`: its icons in the dock, its wallpaper `wallpaper` (by its place
+/// among the theme's) on every screen, and its look. The icons and the look are applied even when
+/// the wallpaper fails; the reason is returned then.
+pub(crate) fn apply_theme(theme: &vistalet::Theme, wallpaper: Option<usize>) -> std::result::Result<(), String> {
+    let dir = vistalet::theme_dir(&theme.id);
+    // The entry kept with the theme when it was downloaded is the one its files match.
+    let theme = vistalet::local(&theme.id).unwrap_or_else(|| theme.clone());
+    set_dock_series(Some(dir.to_string_lossy().into_owned()));
+    let wall = wallpaper.and_then(|n| theme.wallpapers.get(n));
+    let result = match wall {
+        Some(w) => vistalet::set_wallpaper(&dir, w),
+        None => Ok(()),
+    };
+    let look = theme.look.clone().unwrap_or_default();
+    let applied = wall.filter(|_| result.is_ok()).map(|w| w.name.clone());
+    change_look(|s| {
+        if let Some(tint) = look.tint.as_deref().filter(|t| ["dark", "light", "auto"].contains(t)) {
+            s.tint = tint.to_string();
+        }
+        if let Some(bar) = &look.bar {
+            s.bar_glass = bar.glass.map(|g| g.min(LEVELS.len() as u8 - 1)).unwrap_or(s.bar_glass);
+            s.bar_blur = bar.blur.unwrap_or(s.bar_blur);
+        }
+        if let Some(dock) = &look.dock {
+            s.dock_glass = dock.glass.map(|g| g.min(LEVELS.len() as u8 - 1)).unwrap_or(s.dock_glass);
+            s.dock_blur = dock.blur.unwrap_or(s.dock_blur);
+        }
+        s.theme = Some(theme.id.clone());
+        if applied.is_some() || wall.is_none() {
+            s.theme_wallpaper = applied.clone();
+        }
+    });
+    result
+}
+
+/// Makes `folder` the dock's icon series (none: the applications' own icons), keeps it, and draws
+/// the dock again.
+pub(crate) fn set_dock_series(folder: Option<String>) {
+    change_settings(|s| s.dock_series = folder);
+    refresh_dock_icons();
+}
+
+/// Draws the dock's icons again, after a change of series or of an application's icon.
+fn refresh_dock_icons() {
+    APP.with(|app| {
+        let Ok(mut app) = app.try_borrow_mut() else { return };
+        let Some(app) = app.as_mut() else { return };
+        app.icon_cache.clear();
         if let Err(e) = rebuild_dock(app) {
             eprintln!("dock: {e}");
         }
@@ -3645,6 +4141,8 @@ const MEDIA_PLAY_PAUSE: usize = 601;
 const MEDIA_PREVIOUS: usize = 602;
 const MEDIA_NEXT: usize = 603;
 const MEDIA_APP: usize = 604;
+/// The audio visualizer's switch (see `visualizer`).
+const MEDIA_VISUALIZER: usize = 605;
 
 /// "3:07" or "1:02:45".
 fn clock_time(seconds: f64) -> String {
@@ -3695,6 +4193,10 @@ fn media_menu(hwnd: HWND) {
             buttons.push(panel::Button { id: MEDIA_NEXT, glyph: '\u{E893}', primary: false, colour: None });
         }
         rows.push(panel::Row::Buttons(buttons));
+        rows.push(panel::Row::Toggle { id: MEDIA_VISUALIZER, glyph: Some('\u{E9D9}'), text: "Visualiseur dans la barre".to_string(), on: visualizer::enabled() });
+        if visualizer::enabled() {
+            rows.push(panel::Row::Note("Lit tout ce que joue la sortie, appels compris, sans rien garder".to_string()));
+        }
         if !m.app.is_empty() {
             rows.push(panel::Row::Separator);
             rows.push(panel::Row::Command { id: MEDIA_APP, glyph: Some('\u{E8A7}'), text: "Afficher l'application".to_string(), detail: None });
@@ -3705,6 +4207,7 @@ fn media_menu(hwnd: HWND) {
         MEDIA_PLAY_PAUSE => media::send(media::Command::PlayPause),
         MEDIA_PREVIOUS => media::send(media::Command::Previous),
         MEDIA_NEXT => media::send(media::Command::Next),
+        MEDIA_VISUALIZER => visualizer::set_enabled(!visualizer::enabled()),
         _ => {}
     };
     if bar_panel(hwnd, bar::Item::Media, &mut build, &mut toggle) == MEDIA_APP
@@ -3920,9 +4423,13 @@ const CLOCK_EVENTS: usize = 5;
 
 /// The clock's panel: the next appointments, a countdown, and Windows' calendar and clock.
 fn clock_menu(hwnd: HWND) {
-    let mut build = |_: usize| -> panel::Page {
+    let mut build = |p: usize| -> panel::Page {
+        // Moorlet's own appointments, the reminders and the online calendars (see `agenda`).
+        if p > 0 {
+            return agenda::page(p);
+        }
         let mut rows = vec![panel::Row::Section("Agenda".to_string())];
-        match calendar::latest() {
+        match agenda::events() {
             None => rows.push(panel::Row::Note("Lecture des calendriers…".to_string())),
             Some(Err(_)) => rows.push(panel::Row::Note("Calendriers de Windows inaccessibles".to_string())),
             Some(Ok(events)) if events.is_empty() => rows.push(panel::Row::Note("Aucun rendez-vous dans les 7 jours".to_string())),
@@ -3934,6 +4441,7 @@ fn clock_menu(hwnd: HWND) {
                 }
             }
         }
+        rows.extend(agenda::links());
         rows.push(panel::Row::Separator);
         rows.push(panel::Row::Section("Minuteur".to_string()));
         match timer::left() {
@@ -3957,6 +4465,9 @@ fn clock_menu(hwnd: HWND) {
         panel::Page { title: None, rows }
     };
     let mut toggle = |id: usize| {
+        if agenda::toggle(id) {
+            return;
+        }
         if id == CLOCK_FOCUS {
             timer::start_focus(timer::FOCUS_MINUTES);
             notifications::set_quiet(true);
@@ -3979,7 +4490,7 @@ fn clock_menu(hwnd: HWND) {
         // An appointment opens the calendar, as Windows' own clock does.
         id if id == CLOCK_CALENDAR || (CLOCK_EVENT..CLOCK_EVENT + CLOCK_EVENTS).contains(&id) => launch("ms-actioncenter:"),
         CLOCK_CLOCK => launch("ms-clock:"),
-        _ => {}
+        id => agenda::command(hwnd, id),
     }
 }
 
@@ -4984,7 +5495,8 @@ fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         if hwnd != app.surfaces[DOCK].hwnd {
             return false;
         }
-        icon_at(app, pt.x as f32).is_some()
+        // The desktop's bar too: elsewhere a click would start dragging the dock.
+        icon_at(app, pt.x as f32).is_some() || on_desktop_bar(app, pt.x as f32)
     });
     LRESULT(if over_icon { HTCLIENT } else { HTCAPTION } as isize)
 }
@@ -4997,27 +5509,48 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
         let Some(app) = app.as_mut() else { return Ok(false) };
         let track = !app.tracking_leave;
         app.tracking_leave = true;
-        let hovered = icon_at(app, x);
+        // Past the icons the plate's right end stays put while the wave is up, so the bar is
+        // found in the same place whether the icons are magnified or not.
+        let on_bar = on_desktop_bar(app, x);
+        let hovered = if on_bar { None } else { icon_at(app, x) };
         let now = Instant::now();
         // Entering: the wave rises; then it follows the pointer, which the compositor reads.
         if app.wave_since.is_none() {
             app.wave_since = Some(now);
             set_dock_region(app, true);
         }
-        layout_dock(app, Some(x), RISE_MS)?;
+        // On the desktop's bar no icon grows: the wave settles until the pointer comes back.
+        if on_bar {
+            layout_dock(app, None, SETTLE_MS)?;
+        } else {
+            layout_dock(app, Some(x), RISE_MS)?;
+        }
         let changed = hovered != app.hovered;
         app.hovered = hovered;
+        let _ = app.desktop_bar.SetOpacity(if app.geometry.tail == 0.0 { 0.0 } else if on_bar { DESKTOP_BAR_HOVER } else { DESKTOP_BAR_REST });
+        let was_bar = DESKTOP_TIP.swap(on_bar, std::sync::atomic::Ordering::Relaxed);
         match hovered {
+            // An icon's menu is open over the dock: the name would sit on top of it.
+            _ if DOCK_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) => hide_tooltip(app),
+            None if on_bar => {
+                let fresh = !was_bar || !unsafe { IsWindowVisible(app.tip.surface.hwnd) }.as_bool();
+                if fresh {
+                    render_tooltip_text(app, "Afficher le bureau")?;
+                }
+                let (left, plate_y, width, _) = app.surfaces[DOCK].plate.get();
+                let g = &app.geometry;
+                place_tooltip_at(app, left + width - (g.pad + g.tail) / 2.0, plate_y + g.pad, fresh)?;
+            }
             // The windows' previews stand in for the name.
             Some(_) if app.preview.icon.is_some() => hide_tooltip(app),
             Some(i) => {
-                let fresh = changed || !unsafe { IsWindowVisible(app.tip.surface.hwnd) }.as_bool();
+                let fresh = changed || was_bar || !unsafe { IsWindowVisible(app.tip.surface.hwnd) }.as_bool();
                 if fresh {
                     render_tooltip(app, i)?;
                 }
                 place_tooltip(app, i, fresh)?;
             }
-            None if changed => hide_tooltip(app),
+            None if changed || was_bar => hide_tooltip(app),
             None => {}
         }
         Ok(track)
@@ -5035,6 +5568,12 @@ fn on_mouse_leave(hwnd: HWND) {
         let Some(app) = app.as_mut() else { return };
         app.tracking_leave = false;
         app.hovered = None;
+        if app.geometry.tail > 0.0 {
+            let _ = app.desktop_bar.SetOpacity(DESKTOP_BAR_REST);
+        }
+        if DESKTOP_TIP.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            hide_tooltip(app);
+        }
         if app.wave_since.take().is_none() {
             return;
         }
@@ -5045,7 +5584,7 @@ fn on_mouse_leave(hwnd: HWND) {
 }
 
 /// Automatic hiding, checked every `AUTOHIDE_POLL_MS`: a shown dock slides away once the pointer
-/// has been off it for `AUTOHIDE_DELAY_MS` (never while its menu is open or its wave is up); a hidden
+/// has been off it for the delay chosen (`Settings::dock_hide_delay`; never while its menu is open or its wave is up); a hidden
 /// dock comes back when the pointer reaches the screen's bottom edge below it.
 fn on_autohide_tick() {
     APP.with(|app| {
@@ -5096,9 +5635,24 @@ fn on_autohide_tick() {
             && pointer.x < x + w + AUTOHIDE_MARGIN
             && pointer.y >= window.top - AUTOHIDE_MARGIN
             && pointer.y < bottom;
+        // A click elsewhere (a button held now, or another window brought to the front) hides the
+        // dock at once, its wave too: the user has moved on to a window.
+        let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0);
+        let front = running::foreground().0 as isize;
+        let switched = LAST_FRONT.replace(front) != front;
+        if !near && (pressed || switched) && !MENU_OPEN.get() && app.preview.icon.is_none() {
+            if app.wave_since.take().is_some() {
+                app.hovered = None;
+                app.tracking_leave = false;
+                let _ = layout_dock(app, None, 0);
+                set_dock_region(app, false);
+            }
+            let _ = hide_dock(app);
+            return;
+        }
         if near || MENU_OPEN.get() || app.wave_since.is_some() || app.preview.icon.is_some() {
             app.pointer_seen = now;
-        } else if now.checked_duration_since(app.pointer_seen).is_some_and(|away| away.as_millis() > AUTOHIDE_DELAY_MS) {
+        } else if now.checked_duration_since(app.pointer_seen).is_some_and(|away| away.as_millis() > app.settings.dock_hide_delay.min(settings::HIDE_DELAY_MAX) as u128) {
             let _ = hide_dock(app);
         }
     });
@@ -5292,13 +5846,38 @@ fn on_settled(hwnd: HWND) {
 /// an application without one is launched.
 fn on_click(lparam: LPARAM) {
     let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    // The bar at the dock's end: the desktop, or the windows back, as Windows + D does.
+    if APP.with(|app| app.try_borrow().ok().and_then(|a| a.as_ref().map(|a| on_desktop_bar(a, x)))).unwrap_or(false) {
+        press_with_windows_key(VK_D);
+        return;
+    }
     let picked = APP.with(|app| {
         let app = app.try_borrow().ok()?;
         let app = app.as_ref()?;
         let icon = &app.icons[icon_at(app, x)?];
-        Some((icon.path.clone(), icon.key.clone(), icon.visual.clone(), app.compositor.clone()))
+        let dock = app.surfaces[DOCK].hwnd;
+        let mut rect = RECT::default();
+        let above = unsafe { GetWindowRect(dock, &mut rect) }
+            .ok()
+            .map(|_| POINT { x: rect.left + icon.centre.round() as i32, y: rect.top + icon.top.round() as i32 - (8.0 * app.scale).round() as i32 });
+        Some((icon.path.clone(), icon.key.clone(), icon.visual.clone(), app.compositor.clone(), icon.name.clone(), dock, above))
     });
-    let Some((path, key, visual, compositor)) = picked else { return };
+    let Some((path, key, visual, compositor, name, dock, above)) = picked else { return };
+
+    // A pinned folder shows its newest files above its icon rather than opening.
+    if let Some(at) = above
+        && stack::is_folder(&path)
+    {
+        APP.with(|app| {
+            if let Ok(app) = app.try_borrow()
+                && let Some(app) = app.as_ref()
+            {
+                hide_tooltip(app);
+            }
+        });
+        stack::show(dock, at, &path, &name);
+        return;
+    }
 
     let windows = running::windows_of(&key);
     if let Some(&front) = windows.first() {
@@ -5451,6 +6030,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             refresh_bar(false);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == VISUALIZER_TIMER => {
+            on_visualizer_tick();
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             on_mouse_move(hwnd, lparam);
             LRESULT(0)
@@ -5470,6 +6053,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             let _ = unsafe { ScreenToClient(hwnd, &mut at) };
             on_bar_right_click(hwnd, LPARAM(((at.y as u16 as isize) << 16) | at.x as u16 as isize));
             LRESULT(0)
+        }
+        // The wheel over the virtual desktops goes to the one before or after.
+        WM_MOUSEWHEEL if is_bar(hwnd) => {
+            let mut at = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+            let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+            let item = APP.with(|app| app.try_borrow().ok().and_then(|a| a.as_ref().and_then(|a| bar_item_at(a, hwnd, at.x as f32))));
+            if matches!(item, Some(bar::Item::Desktop(_))) {
+                desktops::on_wheel((wparam.0 >> 16) as u16 as i16);
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
         WM_RBUTTONUP => {
             preview::dismiss();
@@ -5515,6 +6110,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             on_shell_event(wparam.0 as u32, HWND(lparam.0 as *mut _));
             LRESULT(0)
         }
+        WM_CLIPBOARDUPDATE => {
+            clipboard::changed();
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             if let Some(action) = shortcuts::action_of(wparam.0 as i32) {
                 run_shortcut(&action);
@@ -5546,6 +6145,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             on_key(VIRTUAL_KEY(wparam.0 as u16));
+            LRESULT(0)
+        }
+        WM_DROPFILES if is_bar(hwnd) => {
+            let handle = HDROP(wparam.0 as *mut _);
+            let files: Vec<String> = drop::files(handle);
+            unsafe { DragFinish(handle) };
+            shelf::add(&files);
+            tools::open(hwnd, "shelf");
             LRESULT(0)
         }
         WM_DROPFILES => {

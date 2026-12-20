@@ -309,7 +309,7 @@ pub fn picked(hwnd: HWND, id: usize) {
         }
         FOLDER..DELETE => {
             let Some(n) = all.get(id - FOLDER).and_then(|e| e.profile) else { return };
-            if let Some(dir) = pick_folder(hwnd, Some(Path::new(&s.ai_profiles[n].dir))) {
+            if let Some(dir) = pick_folder(hwnd, Some(Path::new(&s.ai_profiles[n].dir)), "Dossier du profil") {
                 change(|s| s.ai_profiles[n].dir = dir.to_string_lossy().into_owned());
             }
         }
@@ -332,7 +332,7 @@ pub fn picked(hwnd: HWND, id: usize) {
 /// no other service uses.
 fn add_profile(hwnd: HWND, service: &str, service_name: &str) {
     let start = std::env::var("USERPROFILE").map(PathBuf::from).ok();
-    let Some(dir) = pick_folder(hwnd, start.as_deref()) else { return };
+    let Some(dir) = pick_folder(hwnd, start.as_deref(), "Dossier du profil") else { return };
     let suggested = dir.file_name().map(|n| n.to_string_lossy().trim_start_matches('.').to_string()).unwrap_or_default();
     let Some(name) = ask_name(hwnd, &format!("Nouveau profil {service_name}"), suggested) else { return };
     change(|s| {
@@ -363,13 +363,13 @@ fn ask_name(hwnd: HWND, title: &str, initial: String) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Windows' folder picker, starting in `start`; the folder chosen, or None.
-fn pick_folder(owner: HWND, start: Option<&Path>) -> Option<PathBuf> {
+/// Windows' folder picker, titled `title` and starting in `start`; the folder chosen, or None.
+pub(crate) fn pick_folder(owner: HWND, start: Option<&Path>, title: &str) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let options = dialog.GetOptions().ok()?;
         dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
-        let _ = dialog.SetTitle(w!("Dossier du profil"));
+        let _ = dialog.SetTitle(&HSTRING::from(title));
         if let Some(start) = start
             && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None)
         {

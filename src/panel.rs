@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 use windows_numerics::{Vector2, Vector3};
 
-use crate::{APP, DARK_INK, LEVELS, LIGHT_INK, PANEL_CLASS, Surface, create_surface};
+use crate::{APP, DARK_INK, LIGHT_INK, PANEL_CLASS, Surface, create_surface};
 
 /// One line of a page.
 pub enum Row {
@@ -133,8 +133,29 @@ pub fn dismissible(row: usize, id: usize) {
     DISMISSIBLE.with(|s| s.borrow_mut().push((row, id)));
 }
 
+/// A choice offered by a right click on a line: the line, the command, its glyph and its text.
+type Choice = (usize, usize, char, String);
+
+thread_local! {
+    /// More choices offered by a right click on a line of the page being built (`menu_choice`).
+    static CHOICES: std::cell::RefCell<Vec<Choice>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Offers `text` in the menu a right click on line `row` of the page being built opens, above
+/// « Effacer » when the line is dismissible: picking it calls `toggle` with `id`, and the panel
+/// stays open with the page built again. Call from `build`.
+pub fn menu_choice(row: usize, id: usize, glyph: char, text: &str) {
+    CHOICES.with(|s| s.borrow_mut().push((row, id, glyph, text.to_string())));
+}
+
+/// The right-click choices of the page just built.
+fn take_choices() -> Vec<Choice> {
+    CHOICES.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+
 /// Builds page `n`, starting its dismissible lines afresh.
 fn fresh(build: &mut dyn FnMut(usize) -> Page, n: usize) -> Page {
+    CHOICES.with(|s| s.borrow_mut().clear());
     DISMISSIBLE.with(|s| s.borrow_mut().clear());
     STAYING.with(|s| s.borrow_mut().clear());
     LIVE.set(None);
@@ -155,7 +176,9 @@ thread_local! {
 }
 
 /// Lets command `id` of the page being built act as a switch does: `toggle` is called with it
-/// and the panel stays open, while the line keeps its detail on the right. Call from `build`.
+/// and the panel stays open, while the line keeps its detail on the right. For a text field,
+/// Enter then calls `toggle` with its text in `typed`, and the field starts empty again.
+/// Call from `build`.
 pub fn stays_open(id: usize) {
     STAYING.with(|s| s.borrow_mut().push(id));
 }
@@ -343,12 +366,26 @@ fn flyout(owner: HWND, open: &Open, row: usize, page: usize, build: &mut dyn FnM
     over(owner, open, anchor, &mut |p| build(if p == 0 { page } else { p }), toggle)
 }
 
-/// A menu at the pointer offering « Effacer », which picks `id` (a right click on a dismissible
-/// line). 0 when nothing was picked.
-fn dismiss_menu(owner: HWND, open: &Open, id: usize) -> Result<usize> {
+/// The choices a right click on line `row` offers: those of `menu_choice`, then « Effacer » when
+/// the line can be dismissed. Each is a command, its glyph and its text.
+fn choices_of(open: &Open, row: usize) -> Vec<(usize, char, String)> {
+    let mut choices: Vec<(usize, char, String)> =
+        open.choices.iter().filter(|c| c.0 == row).map(|c| (c.1, c.2, c.3.clone())).collect();
+    if let Some(id) = dismissal(open, row) {
+        choices.push((id, '\u{E711}', "Effacer".to_string()));
+    }
+    choices
+}
+
+/// A menu at the pointer offering `choices` (a right click on a line). Returns the command
+/// picked, or 0 when nothing was.
+fn row_menu(owner: HWND, open: &Open, choices: &[(usize, char, String)]) -> Result<usize> {
     let mut at = POINT::default();
     unsafe { GetCursorPos(&mut at)? };
-    let mut build = |_| Page { title: None, rows: vec![Row::Command { id, glyph: Some('\u{E711}'), text: "Effacer".to_string(), detail: None }] };
+    let mut build = |_| Page {
+        title: None,
+        rows: choices.iter().map(|(id, glyph, text)| Row::Command { id: *id, glyph: Some(*glyph), text: text.clone(), detail: None }).collect(),
+    };
     over(owner, open, Anchor::Below(at), &mut build, &mut |_| {})
 }
 
@@ -532,7 +569,7 @@ fn input_of(page: &Page) -> Option<(usize, String)> {
 }
 
 /// The clipboard's text, for Ctrl+V in a field.
-fn clipboard_text() -> Option<String> {
+pub fn clipboard_text() -> Option<String> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     unsafe {
@@ -744,6 +781,10 @@ pub fn accent_colour() -> D2D1_COLOR_F {
 
 /// The system's accent colour for switches, lighter on the dark tint.
 fn accent(dark: bool) -> D2D1_COLOR_F {
+    // A colour the user chose instead (see `theme`).
+    if let Some(c) = crate::theme::colour(dark) {
+        return c;
+    }
     let kind = if dark { UIColorType::AccentLight2 } else { UIColorType::AccentDark1 };
     let c = UISettings::new().and_then(|s| s.GetColorValue(kind)).unwrap_or(Color { A: 255, R: 0x4C, G: 0xC2, B: 0xFF });
     D2D1_COLOR_F { r: c.R as f32 / 255.0, g: c.G as f32 / 255.0, b: c.B as f32 / 255.0, a: 1.0 }
@@ -1124,6 +1165,8 @@ struct Open {
     typed: Option<(usize, String)>,
     /// The page's dismissible lines and the command dismissing each picks.
     dismiss: Vec<(usize, usize)>,
+    /// The page's extra right-click choices (`menu_choice`).
+    choices: Vec<Choice>,
     /// The page's commands that act and stay open (`stays_open`).
     stay: Vec<usize>,
     /// The command of the page's live text field (`live`).
@@ -1155,7 +1198,7 @@ fn run(owner: HWND, anchor: Anchor, build: &mut dyn FnMut(usize) -> Page, toggle
         let app = app.try_borrow().ok()?;
         let app = app.as_ref()?;
         // Panels are a little more solid than the bar: their text must read over anything.
-        Some((app.compositor.clone(), app.scale, app.dark, LEVELS[app.level].1.max(0.62)))
+        Some((app.compositor.clone(), app.scale, app.dark, crate::glass(app, false).0.max(0.62)))
     }) else {
         return Ok(0);
     };
@@ -1167,6 +1210,7 @@ fn run(owner: HWND, anchor: Anchor, build: &mut dyn FnMut(usize) -> Page, toggle
     let mut stack = vec![0usize];
     let page = fresh(build, 0);
     let dismiss = take_dismissible();
+    let choices = take_choices();
     let stay = take_staying();
     let live = take_live();
     let layout = APP.with(|app| lay_out(&page, app.borrow().as_ref().unwrap().painter.dwrite(), &fonts, scale));
@@ -1182,7 +1226,7 @@ fn run(owner: HWND, anchor: Anchor, build: &mut dyn FnMut(usize) -> Page, toggle
     content.SetSize(Vector2 { X: w as f32, Y: h as f32 })?;
     content.SetBrush(&compositor.CreateSurfaceBrushWithSurface(&drawing)?)?;
     let typed = input_of(&page);
-    let mut open = Open { anchor, surface, content, drawing, page, layout, hover: None, typed, dismiss, stay, live };
+    let mut open = Open { anchor, surface, content, drawing, page, layout, hover: None, typed, dismiss, choices, stay, live };
     TYPED.with(|t| t.borrow_mut().clear());
     redraw(&open, &fonts, scale, dark)?;
 
@@ -1345,18 +1389,23 @@ fn run(owner: HWND, anchor: Anchor, build: &mut dyn FnMut(usize) -> Page, toggle
                 continue;
             }
             WM_RBUTTONDOWN if mine => continue,
-            // A right click on a dismissible line offers to dismiss it.
+            // A right click on a line with choices (to dismiss it, or those the page offers) opens a menu of them.
             WM_RBUTTONUP if mine => {
                 let (x, y) = point();
                 if let Some(Hit::Row(i) | Hit::Dismiss(i)) = aim(&open, scale, x, y)
-                    && let Some(id) = dismissal(&open, i)
+                    && let choices = choices_of(&open, i)
+                    && !choices.is_empty()
                 {
                     open.hover = Some(Hit::Row(i));
                     redraw(&open, &fonts, scale, dark)?;
-                    match dismiss_menu(owner, &open, id)? {
+                    match row_menu(owner, &open, &choices)? {
                         0 if closed_outside(&open) => break 'events,
                         0 => {}
                         id => {
+                            // The menu emptied the typed text: a live page is built again with its field's.
+                            if let Some((_, text)) = &open.typed {
+                                TYPED.with(|t| *t.borrow_mut() = text.clone());
+                            }
                             // As the cross: acts, and the panel stays without the line.
                             toggle(id);
                             show_page(&mut open, fresh(build, *stack.last().unwrap()), &fonts, scale, dark, &compositor)?;
@@ -1461,6 +1510,20 @@ fn run(owner: HWND, anchor: Anchor, build: &mut dyn FnMut(usize) -> Page, toggle
             {
                 let key = VIRTUAL_KEY(msg.wParam.0 as u16);
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                // A field marked `stays_open`: Enter hands its text to `toggle`, empties it, and the
+                // panel stays with the page built again.
+                if key == VK_RETURN
+                    && let Some((id, _)) = open.typed
+                    && open.stay.contains(&id)
+                {
+                    let (_, text) = open.typed.take().unwrap();
+                    TYPED.with(|t| *t.borrow_mut() = text);
+                    toggle(id);
+                    TYPED.with(|t| t.borrow_mut().clear());
+                    show_page(&mut open, fresh(build, *stack.last().unwrap()), &fonts, scale, dark, &compositor)?;
+                    redraw(&open, &fonts, scale, dark)?;
+                    continue;
+                }
                 let (id, text) = open.typed.as_mut().unwrap();
                 match key {
                     VK_RETURN => {
@@ -1655,6 +1718,7 @@ fn show_page(open: &mut Open, page: Page, fonts: &Fonts, scale: f32, dark: bool,
     }
     open.page = page;
     open.dismiss = take_dismissible();
+    open.choices = take_choices();
     open.stay = take_staying();
     open.live = take_live();
     open.layout = layout;

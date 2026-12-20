@@ -79,6 +79,11 @@ pub fn profiles_dir() -> PathBuf {
 
 /// Where exports are written and imports are read: `Moorlet` in the user's Documents folder.
 pub fn exports_dir() -> PathBuf {
+    documents_dir().join("Moorlet")
+}
+
+/// The user's Documents folder, wherever Windows moved it.
+pub fn documents_dir() -> PathBuf {
     let documents = unsafe {
         SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok().and_then(|path| {
             let text = path.to_string().ok();
@@ -87,8 +92,8 @@ pub fn exports_dir() -> PathBuf {
         })
     };
     match documents {
-        Some(text) if !text.is_empty() => PathBuf::from(text).join("Moorlet"),
-        _ => PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Documents").join("Moorlet"),
+        Some(text) if !text.is_empty() => PathBuf::from(text),
+        _ => PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Documents"),
     }
 }
 

@@ -1,5 +1,5 @@
 //! Files dropped on the dock: open them with the application of the icon they land on, or pin the
-//! programs dropped beside the icons.
+//! programs or folders dropped beside the icons.
 
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
@@ -12,7 +12,7 @@ use windows::core::{HSTRING, Interface};
 pub enum Drop {
     /// Opens the files with the application of the icon they were dropped on.
     OpenWith { app: String, files: Vec<String> },
-    /// Pins these programs (executables, after shortcuts are resolved).
+    /// Pins these programs and folders (after shortcuts are resolved).
     Pin(Vec<String>),
     /// Nothing to do (a packaged application's icon, or nothing usable).
     Nothing,
@@ -20,14 +20,21 @@ pub enum Drop {
 
 /// Decides what dropping `files` does: on the icon of `target` (its dock path), or beside the icons.
 pub fn decide(target: Option<&str>, files: &[String]) -> Drop {
+    decide_with(target, files, &|p| std::path::Path::new(p).is_dir())
+}
+
+/// `decide`, with `is_folder` telling whether a path is a folder (so tests need no disk).
+pub fn decide_with(target: Option<&str>, files: &[String], is_folder: &dyn Fn(&str) -> bool) -> Drop {
     match target {
         // Opening files with a packaged application needs the activation manager: not handled yet.
         Some(path) if path.starts_with(crate::running::APPS_FOLDER) => Drop::Nothing,
+        // Files dropped on a folder are not copied or moved into it: not handled yet.
+        Some(path) if is_folder(path) => Drop::Nothing,
         Some(path) if !files.is_empty() => Drop::OpenWith { app: path.to_string(), files: files.to_vec() },
         Some(_) => Drop::Nothing,
         None => {
-            let programs: Vec<String> = files.iter().filter(|f| f.to_ascii_lowercase().ends_with(".exe")).cloned().collect();
-            if programs.is_empty() { Drop::Nothing } else { Drop::Pin(programs) }
+            let pins: Vec<String> = files.iter().filter(|f| f.to_ascii_lowercase().ends_with(".exe") || is_folder(f)).cloned().collect();
+            if pins.is_empty() { Drop::Nothing } else { Drop::Pin(pins) }
         }
     }
 }
@@ -53,13 +60,15 @@ pub fn point(drop: HDROP) -> POINT {
     at
 }
 
-/// The program a `.lnk` shortcut points to, or `path` itself when it is not a shortcut to a program
-/// or cannot be read.
+/// The program or folder a `.lnk` shortcut points to, or `path` itself when it is not a shortcut to
+/// one of them or cannot be read.
 pub fn resolve(path: &str) -> String {
     if !path.to_ascii_lowercase().ends_with(".lnk") {
         return path.to_string();
     }
-    target_of(path).filter(|t| t.to_ascii_lowercase().ends_with(".exe")).unwrap_or_else(|| path.to_string())
+    target_of(path)
+        .filter(|t| t.to_ascii_lowercase().ends_with(".exe") || std::path::Path::new(t).is_dir())
+        .unwrap_or_else(|| path.to_string())
 }
 
 /// The target path stored in the shortcut file at `path`.
@@ -110,6 +119,26 @@ mod tests {
     #[test]
     fn pins_nothing_without_a_program() {
         assert_eq!(decide(None, &list(&["b.txt"])), Drop::Nothing);
+    }
+
+    #[test]
+    fn pins_a_folder_dropped_beside_the_icons() {
+        let folder = |p: &str| p.ends_with("Downloads");
+        let files = list(&["C:\\u\\Downloads", "b.txt", "C:\\t\\a.exe"]);
+        assert_eq!(decide_with(None, &files, &folder), Drop::Pin(list(&["C:\\u\\Downloads", "C:\\t\\a.exe"])));
+    }
+
+    #[test]
+    fn files_dropped_on_a_folder_do_nothing() {
+        let folder = |p: &str| p.ends_with("Downloads");
+        assert_eq!(decide_with(Some("C:\\u\\Downloads"), &list(&["a.txt"]), &folder), Drop::Nothing);
+    }
+
+    #[test]
+    fn a_folder_dropped_on_a_program_opens_with_it() {
+        let folder = |p: &str| p.ends_with("Downloads");
+        let files = list(&["C:\\u\\Downloads"]);
+        assert_eq!(decide_with(Some("C:\\x\\code.exe"), &files, &folder), Drop::OpenWith { app: "C:\\x\\code.exe".to_string(), files });
     }
 
     #[test]

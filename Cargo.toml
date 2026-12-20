@@ -1,7 +1,10 @@
 [package]
 name = "moorlet"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "A frosted menu bar and dock for Windows"
+license = "PolyForm-Noncommercial-1.0.0"
+repository = "https://github.com/devohmycode/moorlet"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -59,6 +62,9 @@ features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_Security_Cryptography",
+    "Storage",
+    "Storage_Streams",
     "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Performance",

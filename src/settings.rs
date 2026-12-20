@@ -21,6 +21,9 @@ pub struct Settings {
     /// The bar shows how much of their plan limits Claude Code and Codex have used.
     #[serde(default = "yes")]
     pub ai_usage: bool,
+    /// Moorlet looks once a day for a newer release on GitHub and offers to install it.
+    #[serde(default = "yes")]
+    pub update_check: bool,
     /// The bar's parts the user left out: tray, hardware, devices, weather, media.
     pub bar_hidden: Vec<String>,
     /// Notification-area applications kept under the chevron rather than on the bar, by their
@@ -38,6 +41,10 @@ pub struct Settings {
     /// The dock's icons at rest, in pixels at 100 % (from `DOCK_ICON_MIN` to `DOCK_ICON_MAX`).
     #[serde(default = "dock_icon")]
     pub dock_icon: u32,
+    /// How large the icon under the pointer grows, in percent of its size at rest (from
+    /// `DOCK_MAGNIFY_MIN` to `DOCK_MAGNIFY_MAX`; 100: not at all).
+    #[serde(default = "dock_magnify")]
+    pub dock_magnify: u32,
     /// The AI services' colours chosen by the user (0xRRGGBB), by service key; the others keep
     /// their brand's colour.
     pub brand_colours: std::collections::BTreeMap<String, u32>,
@@ -102,6 +109,41 @@ pub struct Settings {
     /// Keyboard shortcuts, by action (see `shortcuts::groups`): Windows' modifier flags
     /// (`MOD_CONTROL`…) and the virtual key.
     pub shortcuts: std::collections::BTreeMap<String, (u32, u32)>,
+    /// The folder of the icon series the dock draws its applications with (one `.ico` per
+    /// application, named after it, and their pictures in `PNG`); none: the applications' own icons.
+    pub dock_series: Option<String>,
+    /// The icons the user chose for the dock's applications, by the application's path in lower
+    /// case: an icon's name in the series, a picture's full path, or "" for the application's own.
+    pub dock_icon_choices: std::collections::BTreeMap<String, String>,
+    /// While the dock stands in for the taskbar, a thin bar at its right end shows the desktop
+    /// and brings the windows back, as the taskbar's corner does.
+    #[serde(default = "yes")]
+    pub dock_desktop: bool,
+    /// How long the dock stays once the pointer has left it, before it slides away (milliseconds).
+    #[serde(default = "dock_hide_delay")]
+    pub dock_hide_delay: u32,
+    /// How long the floating bar stays once the pointer has left it, before it hides or folds
+    /// (milliseconds).
+    #[serde(default = "bar_hide_delay")]
+    pub bar_hide_delay: u32,
+    /// How solid the dock's and the bars' glass is: an index into the glass levels (0, the most
+    /// transparent, to 4, opaque).
+    #[serde(default = "glass")]
+    pub dock_glass: u8,
+    #[serde(default = "glass")]
+    pub bar_glass: u8,
+    /// Whether the dock's and the bars' glass blurs what lies behind; without, it is clear.
+    #[serde(default = "yes")]
+    pub dock_blur: bool,
+    #[serde(default = "yes")]
+    pub bar_blur: bool,
+    /// The glass's tint: "dark", "light", or "auto" (as Windows shows applications).
+    #[serde(default = "tint")]
+    pub tint: String,
+    /// The Vistalet theme in use, by its name in the catalogue, and the name of its wallpaper
+    /// applied; none once the dock's icons are changed apart from it.
+    pub theme: Option<String>,
+    pub theme_wallpaper: Option<String>,
 }
 
 /// The hardware readings on the bar until the user chooses: as before they could be chosen.
@@ -146,13 +188,40 @@ fn dock_icon() -> u32 {
     48
 }
 
+pub const DOCK_MAGNIFY_MIN: u32 = 100;
+pub const DOCK_MAGNIFY_MAX: u32 = 250;
+pub const DOCK_MAGNIFY_DEFAULT: u32 = 160;
+
+fn dock_magnify() -> u32 {
+    DOCK_MAGNIFY_DEFAULT
+}
+
+/// The longest delay before the dock or the bar hides (milliseconds).
+pub const HIDE_DELAY_MAX: u32 = 5000;
+
+fn glass() -> u8 {
+    1
+}
+
+fn tint() -> String {
+    "dark".to_string()
+}
+
+fn dock_hide_delay() -> u32 {
+    800
+}
+
+fn bar_hide_delay() -> u32 {
+    700
+}
+
 fn ai_alert() -> u32 {
     80
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { bar_full_width: false, weather_place: None, weather_use_location: true, ai_usage: true, bar_hidden: Vec::new(), tray_in_chevron: Vec::new(), screens_linked: false, bar_width: None, bar_order: Vec::new(), bar_gaps: Default::default(), dock_icon: dock_icon(), brand_colours: Default::default(), ai_hidden: Vec::new(), ai_order: Vec::new(), ai_profiles: Vec::new(), dock_badges: true, dock_this_screen: false, bar_screens: String::new(), bar_screen: None, bar_autohide: false, bar_autofold: false, screen_bars: Default::default(), bar_thresholds: Default::default(), ai_alert: ai_alert(), ai_alerts_sent: Vec::new(), quiet_until: None, hide_taskbar: false, taskbar_state: None, fahrenheit: false, rate_in_bits: false, alerts: Default::default(), hw_bar: hw_bar(), hw_panel_hidden: Vec::new(), disk_space: false, shortcuts: Default::default() }
+        Settings { bar_full_width: false, weather_place: None, weather_use_location: true, ai_usage: true, update_check: true, bar_hidden: Vec::new(), tray_in_chevron: Vec::new(), screens_linked: false, bar_width: None, bar_order: Vec::new(), bar_gaps: Default::default(), dock_icon: dock_icon(), dock_magnify: dock_magnify(), brand_colours: Default::default(), ai_hidden: Vec::new(), ai_order: Vec::new(), ai_profiles: Vec::new(), dock_badges: true, dock_this_screen: false, bar_screens: String::new(), bar_screen: None, bar_autohide: false, bar_autofold: false, screen_bars: Default::default(), bar_thresholds: Default::default(), ai_alert: ai_alert(), ai_alerts_sent: Vec::new(), quiet_until: None, hide_taskbar: false, taskbar_state: None, fahrenheit: false, rate_in_bits: false, alerts: Default::default(), hw_bar: hw_bar(), hw_panel_hidden: Vec::new(), disk_space: false, shortcuts: Default::default(), dock_series: None, dock_icon_choices: Default::default(), dock_desktop: true, dock_hide_delay: dock_hide_delay(), bar_hide_delay: bar_hide_delay(), dock_glass: glass(), bar_glass: glass(), dock_blur: true, bar_blur: true, tint: tint(), theme: None, theme_wallpaper: None }
     }
 }
 

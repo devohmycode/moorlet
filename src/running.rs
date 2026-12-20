@@ -100,6 +100,12 @@ pub fn open_app_items() -> Vec<(Vec<String>, String)> {
         .collect()
 }
 
+/// Every window Alt+Tab would show, on every screen, front-most first, as (the window, its
+/// application's dock item), without hosts and shell surfaces.
+pub fn open_windows() -> Vec<(HWND, String)> {
+    app_windows().into_iter().filter(|w| !NOT_APPS.contains(&w.exe.as_str())).map(|w| (w.hwnd, w.item())).collect()
+}
+
 /// The AUMID of the open packaged application whose executable is `path`, if one is open. Used to
 /// replace a dock item saved as a path inside a Store application's versioned install folder.
 pub fn aumid_for_path(path: &str) -> Option<String> {
@@ -151,6 +157,12 @@ pub fn minimize_all_but(keep: &str) {
 /// The windows Alt+Tab would show for the application with key `key`, front-most first.
 pub fn windows_of(key: &str) -> Vec<HWND> {
     app_windows().into_iter().filter(|w| w.has_key(key)).map(|w| w.hwnd).collect()
+}
+
+/// The windows of the application with key `key` that the dock shows (see `set_dock_screen`),
+/// front-most first.
+pub fn dock_windows_of(key: &str) -> Vec<HWND> {
+    dock_windows().into_iter().filter(|w| w.has_key(key)).map(|w| w.hwnd).collect()
 }
 
 thread_local! {

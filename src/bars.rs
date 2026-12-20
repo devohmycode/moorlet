@@ -452,8 +452,10 @@ mod tests {
     }
 }
 
-/// How long the floating bar stays after the pointer leaves it, before it hides.
-const LINGER: std::time::Duration = std::time::Duration::from_millis(700);
+/// How long the floating bar stays after the pointer leaves it, before it hides or folds.
+fn linger(app: &App) -> std::time::Duration {
+    std::time::Duration::from_millis(app.settings.bar_hide_delay.min(crate::settings::HIDE_DELAY_MAX) as u64)
+}
 /// How long it takes to hide or come back.
 const HIDE_MS: u64 = 220;
 /// Within this of the screen's top edge (pixels at 100 %), the bar counts as against it: it slides
@@ -514,7 +516,7 @@ pub fn autohide_tick(app: &App) {
             LEFT.with(|l| l.borrow_mut().remove(&key));
         } else {
             let since = LEFT.with(|l| *l.borrow_mut().entry(key).or_insert_with(std::time::Instant::now));
-            if since.elapsed() >= LINGER {
+            if since.elapsed() >= linger(app) {
                 LEFT.with(|l| l.borrow_mut().remove(&key));
                 let _ = hide(app, surface, against_top, rect.bottom - screen.top);
             }
@@ -643,7 +645,7 @@ pub fn autofold_tick(app: &App) {
             LEFT.with(|l| l.borrow_mut().remove(&key));
         } else {
             let since = LEFT.with(|l| *l.borrow_mut().entry(key).or_insert_with(std::time::Instant::now));
-            if since.elapsed() >= LINGER {
+            if since.elapsed() >= linger(app) {
                 LEFT.with(|l| l.borrow_mut().remove(&key));
                 let screen = monitor_area(surface.hwnd);
                 let against_top = (rect.top - screen.top) as f32 <= NEAR_TOP * app.scale;

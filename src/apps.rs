@@ -2,7 +2,8 @@
 //!
 //! The pinned list lives in `%APPDATA%\moorlet\dock.json`:
 //! `{ "pinned": ["C:\\Windows\\explorer.exe", "shell:AppsFolder\\<AUMID>", ...] }`
-//! (an executable's path, or a packaged application's AUMID; see `running`). Without that file, the dock starts with
+//! (an executable's path, a packaged application's AUMID, or a folder's path; see `running` and
+//! `stack`). Without that file, the dock starts with
 //! those of a default list that exist on this PC, and writes the file.
 
 use std::path::{Path, PathBuf};
@@ -65,9 +66,13 @@ fn default_pinned() -> Vec<String> {
     .collect()
 }
 
-/// A dock item's name: for a packaged application, the name the Start menu shows; for an
-/// executable, its file description (what Task Manager shows), else its file name.
+/// A dock item's name: for a packaged application, the name the Start menu shows; for a folder,
+/// the name File Explorer shows; for an executable, its file description (what Task Manager shows),
+/// else its file name.
 pub fn display_name(path: &str) -> String {
+    if Path::new(path).is_dir() {
+        return shell_name(path).unwrap_or_else(|| path.trim_end_matches('\\').rsplit('\\').next().unwrap_or(path).to_string());
+    }
     if crate::running::aumid_of(path).is_some() {
         return shell_name(path).unwrap_or_else(|| path.rsplit('\\').next().unwrap_or(path).to_string());
     }
@@ -112,5 +117,30 @@ fn file_description(path: &str) -> Option<String> {
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(value as *const u16, len as usize));
         let text = text.trim_end_matches('\0').trim();
         (!text.is_empty()).then(|| text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_dock_file_reads_as_is() {
+        let text = r#"{ "pinned": ["C:\\Windows\\explorer.exe", "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"] }"#;
+        let file: DockFile = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            file.pinned,
+            vec!["C:\\Windows\\explorer.exe".to_string(), "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_folder_pin_is_a_plain_path() {
+        let pinned = vec!["C:\\Windows\\explorer.exe".to_string(), "C:\\Users\\Public\\Downloads".to_string()];
+        let text = serde_json::to_string_pretty(&DockFile { pinned: pinned.clone() }).unwrap();
+        assert!(text.contains("\"pinned\""));
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        assert_eq!(serde_json::from_str::<DockFile>(&text).unwrap().pinned, pinned);
     }
 }

@@ -119,6 +119,18 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "${PUBLISHER}"
     SendMessage $0 ${WM_CLOSE} 0 0 /TIMEOUT=2000
     Sleep 200
     IntOp $1 $1 + 1
+    ; Windows that stay after a few tries may belong to another copy (a developer's build, stuck):
+    ; that copy is left, as below. Only a Moorlet run from this folder holds the files to replace.
+    ${If} $1 >= 5
+      nsExec::ExecToStack `"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "@(Get-Process moorlet -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq '$INSTDIR\${EXE}' }).Count"`
+      Pop $2
+      Pop $3
+      StrCpy $3 $3 1
+      ${If} $2 == 0
+      ${AndIf} $3 == "0"
+        ${Break}
+      ${EndIf}
+    ${EndIf}
     ${If} $1 >= 25
       MessageBox MB_OK|MB_ICONSTOP "$(StillRunning)" /SD IDOK
       SetErrorLevel 2
@@ -244,6 +256,17 @@ Section "Moorlet" SecMain
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" "$0"
+
+  ; A silent installation started by Moorlet's own update starts it again (/RELAUNCH); the
+  ; finish page that offers it otherwise is not shown.
+  ${If} ${Silent}
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/RELAUNCH" $1
+    ${IfNot} ${Errors}
+      Exec '"$INSTDIR\${EXE}"'
+    ${EndIf}
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"

@@ -67,6 +67,7 @@ pub fn groups() -> Vec<Group> {
             glyph: '\u{E8A9}',
             actions: vec![
                 action("launcher.show", '\u{E721}', "Lanceur d'applications"),
+        action("clipboard.show", '\u{E77F}', "Historique du presse-papiers"),
                 action("panel.logo", '\u{E80F}', "Menu Moorlet"),
                 action("panel.app", '\u{E737}', "Application au premier plan"),
                 action("panel.notifications", '\u{EA8F}', "Notifications"),

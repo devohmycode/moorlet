@@ -1,4 +1,5 @@
-//! The files an application opened lately, for its dock icon's menu.
+//! The files an application opened lately, for its dock icon's menu, and the files opened lately
+//! by any application, for the launcher.
 //!
 //! Windows keeps a shortcut to each file opened lately in the user's Recent folder. A file belongs
 //! to the application Windows opens its type with: the application's executable, or its AUMID for
@@ -20,6 +21,21 @@ const SHORTCUTS_READ: usize = 150;
 /// The files opened lately with the dock item matched by `key` (see `running::item_key`), newest
 /// first, at most `limit`, each still there.
 pub fn files_for(key: &str, limit: usize) -> Vec<PathBuf> {
+    let mut handlers: HashMap<String, bool> = HashMap::new();
+    walk(limit, |target| {
+        let Some(ext) = target.extension().map(|x| format!(".{}", x.to_string_lossy().to_lowercase())) else { return false };
+        *handlers.entry(ext.clone()).or_insert_with(|| opens_with(&ext, key))
+    })
+}
+
+/// The files opened lately, whatever opened them, newest first, at most `limit`, each still there.
+pub fn latest(limit: usize) -> Vec<PathBuf> {
+    walk(limit, |_| true)
+}
+
+/// The targets of the newest shortcuts of the Recent folder that `keep` accepts, newest first, at
+/// most `limit`, each a file still there, once each.
+fn walk(limit: usize, mut keep: impl FnMut(&Path) -> bool) -> Vec<PathBuf> {
     let Some(appdata) = std::env::var_os("APPDATA") else { return Vec::new() };
     let folder = PathBuf::from(appdata).join(r"Microsoft\Windows\Recent");
     let Ok(entries) = std::fs::read_dir(&folder) else { return Vec::new() };
@@ -31,7 +47,6 @@ pub fn files_for(key: &str, limit: usize) -> Vec<PathBuf> {
     shortcuts.sort_by(|a, b| b.0.cmp(&a.0));
 
     let Ok(link) = (unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) }) else { return Vec::new() };
-    let mut handlers: HashMap<String, bool> = HashMap::new();
     let mut files: Vec<PathBuf> = Vec::new();
     for (_, shortcut) in shortcuts.into_iter().take(SHORTCUTS_READ) {
         let Some(target) = target_of(&link, &shortcut) else { continue };
@@ -39,9 +54,7 @@ pub fn files_for(key: &str, limit: usize) -> Vec<PathBuf> {
         if target.to_string_lossy().starts_with(r"\\") {
             continue;
         }
-        let Some(ext) = target.extension().map(|x| format!(".{}", x.to_string_lossy().to_lowercase())) else { continue };
-        let mine = *handlers.entry(ext.clone()).or_insert_with(|| opens_with(&ext, key));
-        if mine && target.is_file() && !files.iter().any(|f| f == &target) {
+        if keep(&target) && target.is_file() && !files.iter().any(|f| f == &target) {
             files.push(target);
             if files.len() == limit {
                 break;
