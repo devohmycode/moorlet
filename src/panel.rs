@@ -48,6 +48,10 @@ pub enum Row {
     Action { id: usize, glyph: Option<char>, text: String },
     /// Large tiles side by side: an icon and a value in a colour, a name and a state.
     Tiles(Vec<Tile>),
+    /// Measures side by side, sharing the line: a value in the accent colour above its name. The
+    /// one being measured (`active`: its place and how far it is, 0 to 1) has a thin bar below.
+    /// Its size does not depend on the values: the panel keeps its size while they come.
+    Stats { items: Vec<Stat>, active: Option<(usize, f32)> },
     /// A gauge: a label and a value above a bar filled to `fraction` (0 to 1), and a dim detail below.
     Meter { label: String, value: String, fraction: f32, colour: Option<D2D1_COLOR_F>, detail: Option<String> },
     /// A large icon in a rounded square beside a title and dim lines (what is playing).
@@ -79,6 +83,12 @@ pub struct Tile {
     pub name: String,
     pub state: String,
     pub colour: D2D1_COLOR_F,
+}
+
+/// A measure of a `Row::Stats`: "2364 Mb/s" above "Réception".
+pub struct Stat {
+    pub value: String,
+    pub name: String,
 }
 
 pub struct Column {
@@ -488,6 +498,8 @@ const NOTE: f32 = 26.0;
 const GAP: f32 = 9.0;
 const TILES: f32 = 132.0;
 const TILE_W: f32 = 124.0;
+const STATS: f32 = 62.0;
+const STAT_W: f32 = 100.0;
 const METER: f32 = 44.0;
 const METER_DETAIL: f32 = 18.0;
 const HERO: f32 = 80.0;
@@ -608,6 +620,8 @@ struct Fonts {
     cross: IDWriteTextFormat,
     big_icon: IDWriteTextFormat,
     big_value: IDWriteTextFormat,
+    /// A measure's value (`Row::Stats`).
+    stat: IDWriteTextFormat,
     centred: IDWriteTextFormat,
     centred_small: IDWriteTextFormat,
     value: IDWriteTextFormat,
@@ -637,6 +651,7 @@ fn fonts(dwrite: &IDWriteFactory, scale: f32) -> Result<Fonts> {
         small_left: make(ui, DWRITE_FONT_WEIGHT_NORMAL, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         big_icon: make(w!("Segoe Fluent Icons"), DWRITE_FONT_WEIGHT_NORMAL, 38.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         big_value: make(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        stat: make(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         centred: make(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         centred_small: make(ui, DWRITE_FONT_WEIGHT_NORMAL, 11.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         value: make(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
@@ -691,6 +706,7 @@ fn lay_out(page: &Page, dwrite: &IDWriteFactory, f: &Fonts, scale: f32) -> Layou
             Row::Separator => (GAP, 0.0),
             Row::Action { text, .. } => (line, 2.0 * OUTER + 44.0 + text_width(dwrite, &f.text, text) / scale + 14.0),
             Row::Tiles(tiles) => (TILES, 2.0 * OUTER + 8.0 + tiles.len() as f32 * TILE_W),
+            Row::Stats { items, .. } => (STATS, 2.0 * OUTER + 8.0 + items.len() as f32 * STAT_W),
             Row::Meter { label, value, detail, .. } => {
                 let line = text_width(dwrite, &f.text, label) + text_width(dwrite, &f.value, value);
                 let d = detail.as_ref().map_or(0.0, |d| text_width(dwrite, &f.small_left, d));
@@ -941,6 +957,30 @@ fn paint(
                         text(&tile.value, &f.big_value, x, top + px(56.0), tile_w, px(32.0), &colour);
                         text(&tile.name, &f.centred, x + px(4.0), top + px(88.0), tile_w - px(8.0), px(20.0), &brush);
                         text(&tile.state, &f.centred_small, x + px(4.0), top + px(106.0), tile_w - px(8.0), px(18.0), &dim);
+                    }
+                }
+                Row::Stats { items, active } => {
+                    // The measures share the line's width.
+                    let left = inner.0 + px(4.0);
+                    let cell = (right - left + px(10.0)) / items.len().max(1) as f32;
+                    let colour = dc.CreateSolidColorBrush(&accent, None)?;
+                    for (k, item) in items.iter().enumerate() {
+                        let x = left + k as f32 * cell;
+                        text(&item.value, &f.stat, x, top + px(6.0), cell, px(26.0), &colour);
+                        text(&item.name, &f.centred_small, x, top + px(32.0), cell, px(18.0), &dim);
+                        if let Some((at, fraction)) = active
+                            && *at == k
+                        {
+                            let (bar_left, bar_right) = (o.X + x + px(18.0), o.X + x + cell - px(18.0));
+                            let bar_top = o.Y + top + px(52.0);
+                            let track = D2D_RECT_F { left: bar_left, top: bar_top, right: bar_right, bottom: bar_top + px(3.0) };
+                            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: track, radiusX: px(1.5), radiusY: px(1.5) }, &faint);
+                            let end = bar_left + (bar_right - bar_left) * fraction.clamp(0.0, 1.0);
+                            if end > bar_left {
+                                let bar = D2D_RECT_F { right: end.max(bar_left + px(3.0)), ..track };
+                                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: px(1.5), radiusY: px(1.5) }, &colour);
+                            }
+                        }
                     }
                 }
                 Row::Meter { label, value, fraction, colour, detail } => {

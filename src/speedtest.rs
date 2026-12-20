@@ -180,9 +180,11 @@ fn read_line(line: &str, outcome: &mut Outcome) -> Line {
     }
 }
 
-/// "312 Mb/s", "8,4 Mb/s", "950 kb/s".
+/// "2,36 Gb/s", "312 Mb/s", "8,4 Mb/s", "950 kb/s".
 pub fn mbps(bits: f64) -> String {
-    if bits >= 100e6 {
+    if bits >= 1e9 {
+        format!("{:.2} Gb/s", bits / 1e9).replace('.', ",")
+    } else if bits >= 100e6 {
         format!("{:.0} Mb/s", bits / 1e6)
     } else if bits >= 1e6 {
         format!("{:.1} Mb/s", bits / 1e6).replace('.', ",")
@@ -215,6 +217,7 @@ mod tests {
 
     #[test]
     fn writes_speeds() {
+        assert_eq!(mbps(2364e6), "2,36 Gb/s");
         assert_eq!(mbps(312.4e6), "312 Mb/s");
         assert_eq!(mbps(8.44e6), "8,4 Mb/s");
         assert_eq!(mbps(950e3), "950 kb/s");

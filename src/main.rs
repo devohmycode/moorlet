@@ -25,6 +25,9 @@ mod http;
 mod hw;
 mod icons;
 mod dock_icons;
+mod desktop_icons;
+mod dock_anchor;
+mod single;
 mod vistalet;
 mod winkey;
 mod vistalet_window;
@@ -181,6 +184,10 @@ const HOLD_TIMER: usize = 7;
 const BAR_HIDE_TIMER: usize = 8;
 /// A bar narrowed to its logo has finished narrowing (see `bars::on_folded`).
 const FOLDED_TIMER: usize = 9;
+/// The bar's one-shot timer that gives new desktop shortcuts their icon once the desktop settled.
+const DESKTOP_TIMER: usize = 32;
+/// How long the desktop must stay calm before then, in milliseconds.
+const DESKTOP_SETTLE_MS: u32 = 1000;
 
 /// Automatic hiding: how often the pointer is checked, how long it must stay away before the dock
 /// slides down, how far around the dock still counts as on it, how long the slide takes, and how
@@ -465,14 +472,25 @@ thread_local! {
     static LAST_FRONT: Cell<isize> = const { Cell::new(0) };
     /// The bar item whose panel was opened last.
     static LAST_PANEL_ITEM: Cell<Option<bar::Item>> = const { Cell::new(None) };
+    /// Where the next bar panel opens instead, above that point: the logo menu opened from the dock.
+    static PANEL_ABOVE: Cell<Option<POINT>> = const { Cell::new(None) };
 }
 
 fn main() -> Result<()> {
     // A restart (see `restart`) names the previous run, which must be gone before this one owns the screen's strip, the shortcuts and the taskbar.
     let args: Vec<String> = std::env::args().collect();
-    if let Some(pid) = profiles::after_pid(&args) {
+    let after = profiles::after_pid(&args);
+    if let Some(pid) = after {
         wait_for_exit(pid);
     }
+    // One Moorlet at a time: another already running (the installed copy, or a build) keeps
+    // the screen.
+    let Some(_instance) = single::claim(after.is_some()) else {
+        if after.is_none() {
+            unsafe { MessageBoxW(None, w!("Moorlet est déjà ouvert."), w!("Moorlet"), MB_OK | MB_ICONINFORMATION | MB_TOPMOST) };
+        }
+        return Ok(());
+    };
     // A panic must not leave the user without a taskbar.
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -636,6 +654,9 @@ fn main() -> Result<()> {
     autostart::refresh();
     register_shortcuts();
     watch_win_key();
+    // The shortcuts put on the desktop while Moorlet was away take their icon too.
+    sync_desktop_icons(false);
+    watch_desktop();
     refresh_bar(true);
     // The clock and the status icons are read again every second; the bar redraws when they change.
     unsafe {
@@ -677,6 +698,7 @@ fn main() -> Result<()> {
         {
             remove_appbar(app);
             bars::release_all(app);
+            dock_anchor::release();
             give_taskbar_back(&mut app.settings);
         }
         // Release the windows and composition surfaces now, while Direct3D is still whole: left to
@@ -729,6 +751,13 @@ fn follow_work_area(app: &mut App) {
     }
     let before = std::mem::replace(&mut app.work_bottom, work.bottom);
     let shift = work.bottom - before;
+    // Anchored, the dock takes its strip again (above Windows' taskbar, or down to the edge).
+    if app.settings.dock_anchored {
+        if shift != 0 {
+            relay_dock(app);
+        }
+        return;
+    }
     // Within this of the old bottom, the dock counts as sitting on it (its own margin is 18 px).
     let near = (60.0 * app.scale).round() as i32;
     if shift == 0 || rect.bottom < before - near {
@@ -756,11 +785,20 @@ const APPBAR_MESSAGE: u32 = WM_APP + 1;
 /// Floats the bar below the screen's top edge, or spans it across the whole top edge and keeps
 /// that strip from other windows; redraws its content at its new size.
 fn set_bar_mode(app: &mut App, full_width: bool) -> Result<()> {
+    // Turned off, no bar shows nor holds a strip.
+    if !app.settings.bar_enabled {
+        bars::turn_off(app);
+        return Ok(());
+    }
     let scale = app.scale;
     let px = |v: f32| (v * scale).round();
     let height = px(40.0) as i32;
     let screen = bars::main_screen(&app.settings);
-    let (x, y, w, h, radius) = if full_width {
+    let (x, y, w, h, radius) = if full_width && app.settings.bar_autohide {
+        // Hiding by itself, it leaves the strip to the windows, as Windows' taskbar does.
+        remove_appbar(app);
+        (screen.area.left, screen.area.top, screen.area.right - screen.area.left, height, 0.0)
+    } else if full_width {
         let rect = claim_appbar(app, screen.area, height)?;
         (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, 0.0)
     } else {
@@ -1420,6 +1458,24 @@ fn sync_dock(mut force: bool, animate: bool) {
     });
 }
 
+/// How far the dock stands above the screen's bottom edge, and the room kept above its plate, in
+/// pixels at 100 %.
+const DOCK_MARGIN: f32 = 18.0;
+const DOCK_ANCHOR_GAP: f32 = 8.0;
+
+/// Holds the strip along the bottom of the screen of `dock` for a dock of geometry `g`, and gives
+/// where its window goes then; none when Windows refuses the strip.
+fn anchored_place(dock: HWND, g: &DockGeometry, scale: f32) -> Option<(i32, i32)> {
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(MonitorFromWindow(dock, MONITOR_DEFAULTTONEAREST), &mut monitor) }.as_bool() {
+        return None;
+    }
+    let margin = DOCK_MARGIN * scale;
+    let height = dock_anchor::strip_height(g.plate_h, g.win_h - g.plate_y() - g.plate_h, margin, DOCK_ANCHOR_GAP * scale);
+    let strip = dock_anchor::hold(monitor.rcMonitor, height)?;
+    Some(dock_anchor::place(strip, g.win_w as i32, g.win_h as i32, margin.round() as i32))
+}
+
 /// Recreates the dock's icons for the pinned then the other open applications, resizes its window
 /// around the same centre and bottom edge, and lays it out at rest.
 fn rebuild_dock(app: &mut App) -> Result<()> {
@@ -1478,11 +1534,17 @@ fn rebuild_dock(app: &mut App) -> Result<()> {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut RECT as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
         let centre = (rect.left + rect.right) / 2;
         let left = (centre - g.win_w as i32 / 2).min(work.right - g.win_w as i32).max(work.left);
+        // Anchored, it sits centred on the strip it holds along its screen's bottom edge.
+        let anchored = (app.settings.dock_anchored && app.settings.dock_enabled).then(|| anchored_place(dock.hwnd, g, app.scale)).flatten();
+        if anchored.is_none() {
+            dock_anchor::release();
+        }
+        let (left, top) = anchored.unwrap_or((left, rect.bottom - g.win_h as i32));
         SetWindowPos(
             dock.hwnd,
             None,
             left,
-            rect.bottom - g.win_h as i32,
+            top,
             g.win_w as i32,
             g.win_h as i32,
             SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1638,6 +1700,24 @@ static DESKTOP_TIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// An icon's menu is open over the dock: the tooltip stays hidden meanwhile.
 static DOCK_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A right click on the dock off its icons: the logo menu (Moorlet's options among it), above
+/// the dock at `x`; with the bar turned off it is the way to them.
+fn logo_menu_from_dock(dock: HWND, x: f32) {
+    let found = APP.with(|app| {
+        let app = app.try_borrow().ok()?;
+        let app = app.as_ref()?;
+        hide_tooltip(app);
+        let (_, top, _, _) = app.surfaces[DOCK].plate_on_screen()?;
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(dock, &mut rect).ok()? };
+        Some((POINT { x: rect.left + x.round() as i32, y: top - (8.0 * app.scale).round() as i32 }, app.surfaces[BAR].hwnd))
+    });
+    let Some((above, bar)) = found else { return };
+    PANEL_ABOVE.set(Some(above));
+    logo_menu(bar);
+    PANEL_ABOVE.set(None);
+}
+
 fn on_context_menu(hwnd: HWND, lparam: LPARAM) {
     let x = (lparam.0 & 0xFFFF) as i16 as f32;
     let picked = APP.with(|app| {
@@ -1649,7 +1729,10 @@ fn on_context_menu(hwnd: HWND, lparam: LPARAM) {
         let at = POINT { x: dock.left + icon.centre.round() as i32, y: dock.top + icon.top.round() as i32 - (8.0 * app.scale).round() as i32 };
         Some((icon.path.clone(), icon.key.clone(), icon.name.clone(), icon.pinned, at))
     });
-    let Some((path, key, name, pinned, at)) = picked else { return };
+    let Some((path, key, name, pinned, at)) = picked else {
+        logo_menu_from_dock(hwnd, x);
+        return;
+    };
     let packaged = running::aumid_of(&path).is_some();
     // File Explorer's icon and a pinned folder's offer to keep another folder.
     let offers_folder = running::exe_name(&path) == "explorer.exe" || stack::is_folder(&path);
@@ -2889,6 +2972,11 @@ fn bar_menu(hwnd: HWND, item: bar::Item, build: &mut dyn FnMut(usize) -> panel::
 }
 
 fn bar_panel_as(hwnd: HWND, item: bar::Item, build: &mut dyn FnMut(usize) -> panel::Page, toggle: &mut dyn FnMut(usize), menu: bool) -> usize {
+    // Opened from the dock: above it.
+    if let Some(above) = PANEL_ABOVE.take() {
+        LAST_PANEL_ITEM.set(Some(item));
+        return if menu { panel::show_menu(hwnd, panel::Anchor::Above(above), build, toggle) } else { panel::show(hwnd, panel::Anchor::Above(above), build, toggle) };
+    }
     // A click on the item whose panel was open has just closed it: it stays closed.
     if panel::just_closed_by_click() && LAST_PANEL_ITEM.get() == Some(item) {
         return 0;
@@ -2940,6 +3028,8 @@ const LOGO_BAR_AUTOFOLD: usize = 142;
 const LOGO_LAUNCHER: usize = 143;
 /// How large the dock's icon under the pointer grows.
 const LOGO_DOCK_MAGNIFY: usize = 144;
+/// The dock anchored to the screen's bottom edge, its strip held from the windows.
+const LOGO_DOCK_ANCHOR: usize = 145;
 /// The Vistalet themes' window, where the dock's icons, the wallpaper and the look are chosen.
 const LOGO_THEMES: usize = 146;
 /// The Appearance page: the glass level and the blur of the bar and of the dock, and the tint.
@@ -2956,6 +3046,11 @@ const LOOK_DOCK_BLUR: usize = 703;
 const LOOK_TINT: usize = 704;
 /// The Windows key alone opens the launcher.
 const LOGO_WIN_KEY: usize = 705;
+/// The desktop's icons take the dock's series too.
+const LOOK_DESKTOP_ICONS: usize = 706;
+/// The bar and the dock shown at all.
+const LOGO_BAR_ENABLED: usize = 707;
+const LOGO_DOCK_ENABLED: usize = 708;
 /// The glass levels' names, from the most transparent (see `LEVELS`).
 const GLASS_NAMES: [&str; 5] = ["Très transparent", "Transparent", "Équilibré", "Presque opaque", "Opaque"];
 /// The bar at the dock's end that shows the desktop.
@@ -3375,19 +3470,27 @@ fn logo_menu(hwnd: HWND) {
             PAGE_OPT_BAR => panel::Page {
                 title: Some("Barre".to_string()),
                 rows: vec![
+                    panel::Row::Toggle { id: LOGO_BAR_ENABLED, glyph: Some('\u{E7C4}'), text: "Afficher la barre".to_string(), on: options.bar_enabled },
+                    panel::Row::Separator,
                     panel::Row::Toggle { id: LOGO_FULL_WIDTH, glyph: Some('\u{E740}'), text: "Sur toute la largeur de l'écran".to_string(), on: logo_full },
                     panel::Row::Page { page: PAGE_SCREENS, glyph: Some('\u{E7F4}'), text: "Écrans de la barre".to_string() },
                     panel::Row::Page { page: PAGE_SHOW, glyph: Some('\u{E7B3}'), text: "Éléments affichés".to_string() },
                     panel::Row::Action { id: LOGO_RESET_ORDER, glyph: Some('\u{E72C}'), text: "Réinitialiser l'ordre".to_string() },
                     panel::Row::Separator,
                     panel::Row::Section("Masquage".to_string()),
-                    panel::Row::Toggle { id: LOGO_BAR_AUTOHIDE, glyph: Some('\u{E8A0}'), text: "Masquer automatiquement".to_string(), on: options.bar_autohide },
-                    panel::Row::Toggle { id: LOGO_BAR_AUTOFOLD, glyph: Some('\u{E73F}'), text: "Réduire automatiquement".to_string(), on: options.bar_autofold },
+                    // Spanning the screen, the bar hides; floating, it folds.
+                    if logo_full {
+                        panel::Row::Toggle { id: LOGO_BAR_AUTOHIDE, glyph: Some('\u{E8A0}'), text: "Masquer automatiquement".to_string(), on: options.bar_autohide }
+                    } else {
+                        panel::Row::Toggle { id: LOGO_BAR_AUTOFOLD, glyph: Some('\u{E73F}'), text: "Réduire automatiquement".to_string(), on: options.bar_autofold }
+                    },
                     delay_slider(LOGO_BAR_DELAY, options.bar_hide_delay),
                 ],
             },
             PAGE_OPT_DOCK => {
                 let mut rows = vec![
+                    panel::Row::Toggle { id: LOGO_DOCK_ENABLED, glyph: Some('\u{E7C4}'), text: "Afficher le dock".to_string(), on: options.dock_enabled },
+                    panel::Row::Separator,
                     panel::Row::Section("Taille des icônes".to_string()),
                     panel::Row::Slider {
                         id: LOGO_DOCK_SIZE,
@@ -3409,6 +3512,8 @@ fn logo_menu(hwnd: HWND) {
                     panel::Row::Separator,
                     panel::Row::Toggle { id: LOGO_DOCK_BADGES, glyph: Some('\u{EA8F}'), text: "Nombre de notifications sur les icônes".to_string(), on: options.dock_badges },
                     panel::Row::Toggle { id: LOGO_DOCK_SCREEN, glyph: Some('\u{E7F4}'), text: "Seulement les fenêtres de son écran".to_string(), on: options.dock_this_screen },
+                    panel::Row::Toggle { id: LOGO_DOCK_ANCHOR, glyph: Some('\u{E8A9}'), text: "Ancré en bas de l'écran".to_string(), on: options.dock_anchored },
+                    panel::Row::Note("Sa place est réservée : les fenêtres agrandies s'arrêtent au-dessus".to_string()),
                 ];
                 // Only while the dock stands in for the taskbar.
                 if options.hide_taskbar {
@@ -3554,15 +3659,23 @@ fn logo_toggle(logo_screen: Option<&str>, id: usize) {
             set_part_shown_on(logo_screen.as_deref(), key, !shown);
         }
         LOGO_RESET_ORDER => reset_bar_order_on(logo_screen.as_deref()),
-        // Hiding and folding exclude each other.
-        LOGO_BAR_AUTOHIDE => change_settings(|s| {
-            s.bar_autohide = !s.bar_autohide;
-            s.bar_autofold &= !s.bar_autohide;
-        }),
-        LOGO_BAR_AUTOFOLD => change_settings(|s| {
-            s.bar_autofold = !s.bar_autofold;
-            s.bar_autohide &= !s.bar_autofold;
-        }),
+        // The full-width bar hides, the floating one folds: each option serves its own kind.
+        LOGO_BAR_AUTOHIDE => {
+            change_settings(|s| s.bar_autohide = !s.bar_autohide);
+            // The strip is held, or left to the windows, as the option now says.
+            APP.with(|app| {
+                if let Ok(mut app) = app.try_borrow_mut()
+                    && let Some(app) = app.as_mut()
+                {
+                    let full = app.settings.bar_full_width;
+                    if let Err(e) = set_bar_mode(app, full) {
+                        eprintln!("bar: {e}");
+                    }
+                }
+            });
+            refresh_bar(true);
+        }
+        LOGO_BAR_AUTOFOLD => change_settings(|s| s.bar_autofold = !s.bar_autofold),
         id if (LOGO_SCREEN_MODE..LOGO_SCREEN_MODE + 3).contains(&id) => {
             let mode = [bars::Mode::Primary, bars::Mode::Copy, bars::Mode::Each][id - LOGO_SCREEN_MODE];
             set_bar_screens(mode, None);
@@ -3583,6 +3696,25 @@ fn logo_toggle(logo_screen: Option<&str>, id: usize) {
             });
         }
         LOGO_AI_ALERT => change_settings(|s| s.ai_alert = alerts::next_level(s.ai_alert)),
+        LOGO_DOCK_ANCHOR => {
+            change_settings(|s| s.dock_anchored = !s.dock_anchored);
+            APP.with(|app| {
+                if let Ok(mut app) = app.try_borrow_mut()
+                    && let Some(app) = app.as_mut()
+                {
+                    if app.settings.dock_anchored {
+                        // Anchored, it stays shown: its place is kept for it.
+                        app.pointer_seen = Instant::now();
+                        if app.surfaces[DOCK].hidden.get() {
+                            let _ = show_dock(app);
+                        }
+                    } else {
+                        dock_anchor::release();
+                    }
+                    relay_dock(app);
+                }
+            });
+        }
         LOGO_DOCK_SCREEN => {
             change_settings(|s| s.dock_this_screen = !s.dock_this_screen);
             sync_dock(true, true);
@@ -3624,6 +3756,12 @@ fn logo_toggle(logo_screen: Option<&str>, id: usize) {
         LOGO_WIN_KEY => {
             change_settings(|s| s.win_key_launcher = !s.win_key_launcher);
             watch_win_key();
+        }
+        LOGO_BAR_ENABLED | LOGO_DOCK_ENABLED => set_shown(id == LOGO_BAR_ENABLED),
+        LOOK_DESKTOP_ICONS => {
+            change_settings(|s| s.desktop_icons = !s.desktop_icons);
+            sync_desktop_icons(true);
+            watch_desktop();
         }
         LOGO_DOCK_DELAY | LOGO_BAR_DELAY => {
             // By tenths of a second.
@@ -3826,6 +3964,8 @@ fn look_page(options: &settings::Settings) -> panel::Page {
     let theme = options.theme.clone().or_else(|| options.dock_series.as_deref().map(dock_icons::series_name)).unwrap_or_else(|| "aucun".to_string());
     let rows = vec![
         panel::Row::Command { id: LOGO_THEMES, glyph: Some('\u{E771}'), text: "Thèmes…".to_string(), detail: Some(theme) },
+        panel::Row::Toggle { id: LOOK_DESKTOP_ICONS, glyph: Some('\u{E7F4}'), text: "Appliquer aussi au Bureau".to_string(), on: options.desktop_icons },
+        panel::Row::Note("Raccourcis et icônes de Windows ; décoché, les icônes d'origine reviennent".to_string()),
         panel::Row::Separator,
         panel::Row::Section("Barre".to_string()),
         panel::Row::Action { id: LOOK_BAR_GLASS, glyph: Some('\u{E790}'), text: format!("Verre : {}", glass(options.bar_glass)) },
@@ -3941,6 +4081,87 @@ pub(crate) fn apply_theme(theme: &vistalet::Theme, wallpaper: Option<usize>) -> 
 pub(crate) fn set_dock_series(folder: Option<String>) {
     change_settings(|s| s.dock_series = folder);
     refresh_dock_icons();
+    sync_desktop_icons(true);
+}
+
+/// Gives the desktop's icons the dock's series when the option asks for it, else their originals
+/// back (when Moorlet had changed them). `asked`: the user's doing (a theme, the option), which
+/// copies the series' icons again and shows a failure; otherwise (a new shortcut, Moorlet
+/// starting) the copies in use serve and a failure is only logged.
+fn sync_desktop_icons(asked: bool) {
+    let (on, series) = APP
+        .with(|app| app.try_borrow().ok().and_then(|a| a.as_ref().map(|a| (a.settings.desktop_icons, a.settings.dock_series.clone()))))
+        .unwrap_or((false, None));
+    if !on && !desktop_icons::changed() {
+        return;
+    }
+    let series = series.filter(|_| on).map(std::path::PathBuf::from);
+    match desktop_icons::apply(series.as_deref(), asked) {
+        Err(e) if asked => {
+            let text = HSTRING::from(format!("Les icônes du Bureau n'ont pas toutes pu être changées : {e}"));
+            unsafe { MessageBoxW(None, &text, w!("Moorlet"), MB_OK | MB_ICONWARNING | MB_TOPMOST) };
+        }
+        Err(e) => eprintln!("desktop icons: {e}"),
+        Ok(_) => {}
+    }
+}
+
+/// Turns the bar (`bar`) or the dock on or off. One of them stays: Moorlet's options open from
+/// the bar's logo or from a right click on the dock.
+fn set_shown(bar: bool) {
+    let refused = APP.with(|app| {
+        let Ok(mut app) = app.try_borrow_mut() else { return false };
+        let Some(app) = app.as_mut() else { return false };
+        let s = &mut app.settings;
+        let (this, other) = if bar { (s.bar_enabled, s.dock_enabled) } else { (s.dock_enabled, s.bar_enabled) };
+        if this && !other {
+            return true;
+        }
+        if bar {
+            s.bar_enabled = !s.bar_enabled;
+        } else {
+            s.dock_enabled = !s.dock_enabled;
+        }
+        settings::save(&app.settings);
+        if bar {
+            if app.settings.bar_enabled {
+                let _ = bars::turn_on(app);
+            }
+            let full = app.settings.bar_full_width;
+            if let Err(e) = set_bar_mode(app, full) {
+                eprintln!("bar: {e}");
+            }
+        } else {
+            if app.settings.dock_enabled {
+                app.pointer_seen = Instant::now();
+                let _ = show_dock(app);
+            } else {
+                preview::hide(app);
+                let _ = hide_dock(app);
+            }
+            // Anchored, its strip is held or given back with it.
+            relay_dock(app);
+        }
+        false
+    });
+    if refused {
+        let text = if bar {
+            "Le dock est désactivé : gardez la barre, ou réactivez d'abord le dock. Sans l'un ni l'autre, les réglages de Moorlet ne seraient plus accessibles."
+        } else {
+            "La barre est désactivée : gardez le dock, ou réactivez d'abord la barre. Sans l'un ni l'autre, les réglages de Moorlet ne seraient plus accessibles."
+        };
+        unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Moorlet"), MB_OK | MB_ICONINFORMATION | MB_TOPMOST) };
+    } else if bar {
+        refresh_bar(true);
+    }
+}
+
+/// Watches the desktop for new shortcuts while its icons follow the series, or stops.
+fn watch_desktop() {
+    let state = APP.with(|app| app.try_borrow().ok().and_then(|a| a.as_ref().map(|a| (a.settings.desktop_icons, a.surfaces[BAR].hwnd))));
+    if let Some((on, bar)) = state {
+        desktop_icons::watch(on, bar);
+    }
 }
 
 /// Draws the dock's icons again, after a change of series or of an application's icon.
@@ -4403,20 +4624,19 @@ const NETWORK_SHOWN: usize = 8;
 /// The speed test's lines: its button, its progress, or what it measured.
 fn speed_rows() -> Vec<panel::Row> {
     let start = |text: &str| panel::Row::Action { id: NETWORK_SPEED, glyph: Some('\u{EC4A}'), text: text.to_string() };
-    let tiles = |o: &speedtest::Outcome| {
-        let tile = |glyph: char, value: Option<String>, name: &str| panel::Tile {
-            glyph,
-            value: value.unwrap_or_else(|| "…".to_string()),
-            name: name.to_string(),
-            state: String::new(),
-            colour: panel::accent_colour(),
-        };
-        panel::Row::Tiles(vec![
-            tile('\u{E896}', o.download.map(speedtest::mbps), "Réception"),
-            tile('\u{E898}', o.upload.map(speedtest::mbps), "Envoi"),
-            tile('\u{EC48}', o.ping.map(|p| format!("{p:.0} ms")), "Latence"),
-        ])
+    // The same line while measuring and after: latency, download, upload, in the order measured.
+    let stats = |o: &speedtest::Outcome, active: Option<(usize, f32)>| {
+        let stat = |value: Option<String>, name: &str| panel::Stat { value: value.unwrap_or_else(|| "—".to_string()), name: name.to_string() };
+        panel::Row::Stats {
+            items: vec![
+                stat(o.ping.map(|p| format!("{p:.0} ms")), "Latence"),
+                stat(o.download.map(speedtest::mbps), "Réception"),
+                stat(o.upload.map(speedtest::mbps), "Envoi"),
+            ],
+            active,
+        }
     };
+    let server = |o: &speedtest::Outcome| panel::Row::Note(o.server.as_ref().map_or_else(|| "Recherche d'un serveur…".to_string(), |s| format!("Serveur : {s}")));
     match speedtest::state() {
         speedtest::State::Idle => {
             let mut rows = vec![start("Tester le débit")];
@@ -4427,26 +4647,15 @@ fn speed_rows() -> Vec<panel::Row> {
         }
         speedtest::State::Installing => vec![panel::Row::Note("Téléchargement de Speedtest…".to_string())],
         speedtest::State::Running { phase, progress, result } => {
-            let label = match phase.as_str() {
-                "download" => "Mesure de la réception",
-                "upload" => "Mesure de l'envoi",
-                _ => "Mesure de la latence",
+            let (at, label) = match phase.as_str() {
+                "download" => (1, "Mesure de la réception…"),
+                "upload" => (2, "Mesure de l'envoi…"),
+                _ => (0, "Mesure de la latence…"),
             };
-            let value = match phase.as_str() {
-                "download" => result.download.map(speedtest::mbps),
-                "upload" => result.upload.map(speedtest::mbps),
-                _ => result.ping.map(|p| format!("{p:.0} ms")),
-            };
-            vec![panel::Row::Meter { label: label.to_string(), value: value.unwrap_or_default(), fraction: progress, colour: None, detail: result.server.clone() }]
+            // Where the button will be, what is being measured: the panel keeps its size.
+            vec![stats(&result, Some((at, progress))), server(&result), panel::Row::Action { id: 0, glyph: Some('\u{EC4A}'), text: label.to_string() }]
         }
-        speedtest::State::Done(outcome) => {
-            let mut rows = vec![tiles(&outcome)];
-            if let Some(server) = &outcome.server {
-                rows.push(panel::Row::Note(format!("Serveur : {server}")));
-            }
-            rows.push(start("Relancer le test"));
-            rows
-        }
+        speedtest::State::Done(outcome) => vec![stats(&outcome, None), server(&outcome), start("Relancer le test")],
         speedtest::State::Failed(message) => vec![panel::Row::Note(format!("Test impossible : {message}")), start("Réessayer")],
     }
 }
@@ -5537,8 +5746,9 @@ fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         if hwnd != app.surfaces[DOCK].hwnd {
             return false;
         }
-        // The desktop's bar too: elsewhere a click would start dragging the dock.
-        icon_at(app, pt.x as f32).is_some() || on_desktop_bar(app, pt.x as f32)
+        // The desktop's bar too: elsewhere a click would start dragging the dock, which stays
+        // in its place when anchored.
+        icon_at(app, pt.x as f32).is_some() || on_desktop_bar(app, pt.x as f32) || app.settings.dock_anchored
     });
     LRESULT(if over_icon { HTCLIENT } else { HTCAPTION } as isize)
 }
@@ -5633,6 +5843,13 @@ fn on_autohide_tick() {
         let Ok(mut app) = app.try_borrow_mut() else { return };
         let Some(app) = app.as_mut() else { return };
         let dock_hwnd = app.surfaces[DOCK].hwnd;
+        // Turned off, the dock leaves and stays away.
+        if !app.settings.dock_enabled {
+            if !app.surfaces[DOCK].hidden.get() {
+                let _ = hide_dock(app);
+            }
+            return;
+        }
         if fullscreen::on(dock_hwnd) {
             if !app.surfaces[DOCK].hidden.get() {
                 app.dock_fullscreen = true;
@@ -5640,10 +5857,12 @@ fn on_autohide_tick() {
             }
             return;
         }
-        if std::mem::take(&mut app.dock_fullscreen) && !app.autohide {
+        // Anchored, the dock keeps its place shown, as Windows' taskbar does.
+        let hides = app.autohide && !app.settings.dock_anchored;
+        if std::mem::take(&mut app.dock_fullscreen) && !hides {
             let _ = show_dock(app);
         }
-        if !app.autohide {
+        if !hides {
             return;
         }
         let mut pointer = POINT::default();
@@ -5682,7 +5901,7 @@ fn on_autohide_tick() {
         let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0);
         let front = running::foreground().0 as isize;
         let switched = LAST_FRONT.replace(front) != front;
-        if !near && (pressed || switched) && !MENU_OPEN.get() && app.preview.icon.is_none() {
+        if !near && (pressed || switched) && !MENU_OPEN.get() && app.preview.icon.is_none() && !dock_held() {
             if app.wave_since.take().is_some() {
                 app.hovered = None;
                 app.tracking_leave = false;
@@ -5750,7 +5969,8 @@ fn bar_busy() -> bool {
 /// Shows the dock's windows again, above other topmost windows, and slides it back up.
 fn show_dock(app: &App) -> Result<()> {
     let dock = &app.surfaces[DOCK];
-    if !dock.hidden.replace(false) {
+    // Turned off, it stays out of sight.
+    if !app.settings.dock_enabled || !dock.hidden.replace(false) {
         return Ok(());
     }
     unsafe {
@@ -5881,6 +6101,136 @@ fn on_settled(hwnd: HWND) {
             let _ = app.surfaces[DOCK].sync_shadow();
         }
     });
+}
+
+/// An icon pressed on the dock: where the press started, the icon's path, and whether it has
+/// moved far enough to be dragged (then the release reorders rather than clicks).
+struct DockDrag {
+    start_x: f32,
+    path: String,
+    moving: bool,
+}
+
+thread_local! {
+    static DOCK_DRAG: RefCell<Option<DockDrag>> = const { RefCell::new(None) };
+}
+
+/// How far, in pixels at 100 %, a pressed icon must move before it is dragged.
+const DOCK_DRAG_START: f32 = 6.0;
+/// How faint the dragged icon shows while it is carried.
+const DOCK_DRAG_OPACITY: f32 = 0.6;
+
+/// A press on a dock icon: it may become a click or a drag (see `drag_dock_icon`).
+fn press_dock(hwnd: HWND, lparam: LPARAM) {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let path = APP.with(|app| {
+        let app = app.try_borrow().ok()?;
+        let app = app.as_ref()?;
+        if hwnd != app.surfaces[DOCK].hwnd || on_desktop_bar(app, x) {
+            return None;
+        }
+        icon_at(app, x).map(|i| app.icons[i].path.clone())
+    });
+    let Some(path) = path else { return };
+    DOCK_DRAG.with(|d| *d.borrow_mut() = Some(DockDrag { start_x: x, path, moving: false }));
+    unsafe { SetCapture(hwnd) };
+}
+
+/// Whether a dock icon is held (pressed, dragged or not).
+fn dock_held() -> bool {
+    DOCK_DRAG.with(|d| d.borrow().is_some())
+}
+
+/// The pointer moves with an icon held: past `DOCK_DRAG_START` the icon is carried, and the dock's
+/// order changes as it passes the other icons. Pinned icons move among the pinned, open ones among
+/// the open; an open icon carried among the pinned becomes pinned there. Returns whether it is
+/// being carried.
+fn drag_dock_icon(lparam: LPARAM) -> bool {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let Some(path) = DOCK_DRAG.with(|d| {
+        let mut d = d.borrow_mut();
+        let drag = d.as_mut()?;
+        let threshold = APP.with(|app| app.try_borrow().ok().and_then(|a| a.as_ref().map(|a| DOCK_DRAG_START * a.scale))).unwrap_or(DOCK_DRAG_START);
+        if !drag.moving && (x - drag.start_x).abs() < threshold {
+            return None;
+        }
+        drag.moving = true;
+        Some(drag.path.clone())
+    }) else {
+        return false;
+    };
+    APP.with(|app| {
+        let Ok(mut app) = app.try_borrow_mut() else { return };
+        let Some(app) = app.as_mut() else { return };
+        hide_tooltip(app);
+        preview::hide(app);
+        let Some(from) = app.icons.iter().position(|icon| icon.path == path) else { return };
+        // Past either end, the end icon's place.
+        let g = &app.geometry;
+        let last = app.icons.len().saturating_sub(1);
+        let to = icon_at(app, x).unwrap_or(if app.icons.is_empty() || x < g.rest_centre(0) { 0 } else { last });
+        let mut changed = false;
+        if to != from {
+            let (target, target_pinned, pinned) = (app.icons[to].path.clone(), app.icons[to].pinned, app.icons[from].pinned);
+            let same = |p: &String, q: &String| p.eq_ignore_ascii_case(q);
+            match (pinned, target_pinned) {
+                (true, true) | (false, false) => {
+                    let list = if pinned { &mut app.pinned } else { &mut app.unpinned };
+                    if let (Some(a), Some(b)) = (list.iter().position(|p| same(p, &path)), list.iter().position(|p| same(p, &target))) {
+                        let item = list.remove(a);
+                        list.insert(b, item);
+                        changed = true;
+                    }
+                }
+                (false, true) => {
+                    if let Some(b) = app.pinned.iter().position(|p| same(p, &target)) {
+                        app.unpinned.retain(|p| !same(p, &path));
+                        app.pinned.insert(b, path.clone());
+                        changed = true;
+                    }
+                }
+                // A pinned icon stays among the pinned: its menu unpins it.
+                (true, false) => {}
+            }
+        }
+        if changed {
+            if let Err(e) = rebuild_dock(app) {
+                eprintln!("dock: {e}");
+            }
+            update_dots(app, &running::open_apps(), false);
+            update_badges(app);
+            set_dock_region(app, true);
+        }
+        let _ = layout_dock(app, Some(x), 0);
+        if let Some(icon) = app.icons.iter().find(|icon| icon.path == path) {
+            let _ = icon.visual.SetOpacity(DOCK_DRAG_OPACITY);
+        }
+    });
+    true
+}
+
+/// The held icon is let go: a drag keeps the new order (returns true); a press that did not move
+/// is a click (returns false). A pointer let go off the dock then lets the wave settle.
+fn release_dock_icon(hwnd: HWND) -> bool {
+    let Some(drag) = DOCK_DRAG.with(|d| d.borrow_mut().take()) else { return false };
+    let _ = unsafe { ReleaseCapture() };
+    if !drag.moving {
+        return false;
+    }
+    APP.with(|app| {
+        let Ok(mut app) = app.try_borrow_mut() else { return };
+        let Some(app) = app.as_mut() else { return };
+        if let Some(icon) = app.icons.iter().find(|icon| icon.path == drag.path) {
+            let _ = icon.visual.SetOpacity(1.0);
+        }
+        // A failure only means the order is not kept for the next run.
+        let _ = apps::save_pinned(&app.pinned);
+        app.tracking_leave = true;
+    });
+    // Watched again: off the dock, the leave comes at once.
+    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+    let _ = unsafe { TrackMouseEvent(&mut tme) };
+    true
 }
 
 /// A click on a dock icon: an application with an open window comes to the front (its front-most
@@ -6076,10 +6426,29 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             on_visualizer_tick();
             LRESULT(0)
         }
+        // A press on a dock icon: a click on release, or a drag that reorders the dock.
+        WM_LBUTTONDOWN => {
+            press_dock(hwnd, lparam);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE if dock_held() && drag_dock_icon(lparam) => LRESULT(0),
+        WM_LBUTTONUP if dock_held() => {
+            if !release_dock_icon(hwnd) {
+                preview::dismiss();
+                on_click(lparam);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED if dock_held() => {
+            release_dock_icon(hwnd);
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             on_mouse_move(hwnd, lparam);
             LRESULT(0)
         }
+        // While an icon is carried the pointer may leave the dock: the wave stays until it is let go.
+        WM_MOUSELEAVE if dock_held() => LRESULT(0),
         WM_MOUSELEAVE => {
             on_mouse_leave(hwnd);
             LRESULT(0)
@@ -6094,6 +6463,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             let mut at = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
             let _ = unsafe { ScreenToClient(hwnd, &mut at) };
             on_bar_right_click(hwnd, LPARAM(((at.y as u16 as isize) << 16) | at.x as u16 as isize));
+            LRESULT(0)
+        }
+        // Off its icons the dock is a caption too (it drags): a right click there opens the logo menu.
+        WM_NCRBUTTONUP if APP.with(|app| app.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.surfaces[DOCK].hwnd == hwnd))).unwrap_or(false) => {
+            let mut at = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+            let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+            preview::dismiss();
+            logo_menu_from_dock(hwnd, at.x as f32);
             LRESULT(0)
         }
         // The wheel over the virtual desktops goes to the one before or after.
@@ -6159,6 +6536,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         // The Windows key alone (see `winkey`): the launcher stands in for the Start menu.
         winkey::WM_WIN_ALONE => {
             run_shortcut("launcher.show");
+            LRESULT(0)
+        }
+        // A file appeared on the desktop: once it has settled, a new shortcut takes its icon.
+        desktop_icons::WM_DESKTOP_CHANGED => {
+            if desktop_icons::foreign_event() {
+                unsafe { SetTimer(Some(hwnd), DESKTOP_TIMER, DESKTOP_SETTLE_MS, None) };
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == DESKTOP_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), DESKTOP_TIMER);
+            }
+            sync_desktop_icons(false);
             LRESULT(0)
         }
         WM_HOTKEY => {

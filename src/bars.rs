@@ -286,8 +286,13 @@ fn place(app: &mut App, i: usize, screen: &Screen, _width: i32, height: i32) -> 
     // Floating, it is as wide as the main bar floats.
     let width = (app.settings.bar_width.map_or(crate::BAR_WIDTH, |w| w as f32) * app.scale).round() as i32;
     unfold_now(app, app.extra_bars[i].surface.hwnd);
+    let hides = app.settings.bar_autohide;
     let extra = &mut app.extra_bars[i];
-    let (x, y, w, h) = if full {
+    let (x, y, w, h) = if full && hides {
+        // Hiding by itself, it leaves the strip to the windows, as Windows' taskbar does.
+        release_strip(extra.surface.hwnd, &mut extra.appbar);
+        (screen.area.left, screen.area.top, screen.area.right - screen.area.left, height)
+    } else if full {
         let strip = claim_strip(extra.surface.hwnd, &mut extra.appbar, screen.area, height).unwrap_or(screen.area);
         (strip.left, strip.top, strip.right - strip.left, height)
     } else {
@@ -438,6 +443,37 @@ pub fn release_all(app: &mut App) {
     }
 }
 
+/// The bar turned off: every bar out of sight, the strips they held given back to the windows.
+pub fn turn_off(app: &mut App) {
+    crate::remove_appbar(app);
+    release_all(app);
+    for surface in std::iter::once(&app.surfaces[crate::BAR]).chain(app.extra_bars.iter().map(|b| &b.surface)) {
+        surface.hidden.set(true);
+        crate::hide_windows(surface);
+    }
+}
+
+/// The bar turned on again: every bar shown as it stood, before it is placed anew.
+pub fn turn_on(app: &App) -> windows::core::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos};
+    for surface in std::iter::once(&app.surfaces[crate::BAR]).chain(app.extra_bars.iter().map(|b| &b.surface)) {
+        if !surface.hidden.replace(false) {
+            continue;
+        }
+        surface.root.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
+        surface.root.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+        surface.root.SetOpacity(1.0)?;
+        surface.shadow.root.SetOpacity(1.0)?;
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            SetWindowPos(surface.shadow.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags)?;
+            SetWindowPos(surface.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags)?;
+        }
+        surface.sync_shadow()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,8 +507,13 @@ thread_local! {
 
 /// Hides the floating bars the pointer has left, and brings one back when the pointer comes to
 /// it: to the screen's top edge above it when it sits against that edge, else to where it is.
-/// Call often (every 100 ms). Without the option, or for the full-width bar, they stay shown.
+/// Call often (every 100 ms). Only a full-width bar hides (a floating one folds instead): without
+/// the option, or floating, they stay shown.
 pub fn autohide_tick(app: &App) {
+    // Turned off, the bars stay out of sight.
+    if !app.settings.bar_enabled {
+        return;
+    }
     let wanted = app.settings.bar_autohide;
     let mut at = windows::Win32::Foundation::POINT::default();
     if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) }.is_err() {
@@ -485,8 +526,8 @@ pub fn autohide_tick(app: &App) {
             let _ = hide(app, surface, false, 0);
             continue;
         }
-        // A full-width bar stays shown.
-        let on = wanted && !full_width_of(app, surface.hwnd);
+        // A floating bar stays shown: it folds instead.
+        let on = wanted && full_width_of(app, surface.hwnd);
         if !on {
             if surface.hidden.get() {
                 let _ = show(app, surface);
@@ -610,6 +651,9 @@ fn logo_end(app: &App, hwnd: HWND) -> Option<f32> {
 /// Folds the floating bars the pointer has left, and unfolds one when the pointer comes to it:
 /// against the top edge, up to a few pixels; elsewhere, narrowed to its logo. Call often.
 pub fn autofold_tick(app: &App) {
+    if !app.settings.bar_enabled {
+        return;
+    }
     let wanted = app.settings.bar_autofold;
     let mut at = windows::Win32::Foundation::POINT::default();
     if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) }.is_err() {
